@@ -165,9 +165,10 @@ const THREAD_FAILED = "This thread didn’t load.";
  * them while an older page loads or has failed. A refresh may replace the
  * rows, and a view over its memory limit or missing its root has dropped them. */
 function countsArrivals(snapshot: ThreadSnapshot) {
+  if (snapshot.canLoadBack) return false;
   if (snapshot.direction !== "older")
     return snapshot.status === "ready" && !snapshot.canLoadMore;
-  if (snapshot.resumed || snapshot.canLoadBack) return false;
+  if (snapshot.resumed) return false;
   return (
     snapshot.status === "ready" ||
     (snapshot.readKind === "older" &&
@@ -725,6 +726,7 @@ function ThreadMessages({
   const strict = snapshot.direction === "older";
   const walked = !snapshot.canLoadMore || snapshot.limited;
   const detached = strict && !!snapshot.canLoadBack;
+  const complete = countsArrivals(snapshot);
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
     channelId,
@@ -920,7 +922,7 @@ function ThreadMessages({
       0,
       ...snapshot.replies.map((reply) => reply.createdAt),
     ),
-    complete: countsArrivals(snapshot),
+    complete,
   });
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [newMessageCount, setNewMessageCount] = useState(0);
@@ -1555,7 +1557,6 @@ function ThreadMessages({
   }, [view, snapshot, walked]);
   useLayoutEffect(() => {
     const previous = previousReplies.current;
-    const complete = countsArrivals(snapshot);
     // Initial traversal has no baseline. Once complete, retain the last
     // observed replies through reconnect loading so recovery can reconcile them.
     if (!complete && !previous.complete) return;
@@ -1578,7 +1579,7 @@ function ThreadMessages({
       };
     if (arrivals > 0 && !follow.current)
       setNewMessageCount((count) => count + arrivals);
-  }, [snapshot]);
+  }, [complete, snapshot.replies]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Rendered rows/profiles change scroll height; sending is explicit navigation intent.
   useLayoutEffect(() => {
     const element = scroller.current;
