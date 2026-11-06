@@ -1041,7 +1041,7 @@ it("offers retry on failures and rejects a non-advancing cursor without erasing 
   expect(h.view.snapshot().replies).toHaveLength(1);
 });
 
-it("drops stale root content when the finite root is missing and exposes explicit page limits", async () => {
+it("drops stale root content when the finite root is missing, then slides a legacy window past its page limit", async () => {
   const h = seeded();
   const missing = h.view.refresh();
   h.next().respond([]);
@@ -1057,30 +1057,51 @@ it("drops stale root content when the finite root is missing and exposes explici
   }
   expect(h.view.snapshot()).toMatchObject({
     limited: true,
-    canLoadMore: false,
+    canLoadMore: true,
+    canLoadBack: false,
   });
-  await h.view.loadMore();
-  expect(h.pending).toHaveLength(0);
+  // Legacy continues toward newer replies, evicting its oldest page.
+  const continuation = h.view.loadMore();
+  const page = h.next();
+  expect(page.filters[1]?.thread_cursor).toBe(500);
+  page.respond([root, reply("51", 510)]);
+  await continuation;
+  expect(h.view.snapshot()).toMatchObject({
+    status: "ready",
+    canLoadBack: true,
+    canLoadMore: true,
+  });
+  expect(h.view.snapshot().replies.map((row) => row.content)).toEqual(
+    Array.from({ length: 50 }, (_, i) => String(i + 2)),
+  );
+  // Reading the oldest page again evicts the newest.
+  const back = h.view.loadBack();
+  const request = h.next();
+  expect(request.filters[1]).not.toHaveProperty("thread_cursor");
+  request.respond([root, reply("1", 10)]);
+  await back;
+  expect(h.view.snapshot()).toMatchObject({
+    canLoadBack: false,
+    canLoadMore: true,
+  });
+  expect(h.view.snapshot().replies.map((row) => row.content)).toEqual(
+    Array.from({ length: 50 }, (_, i) => String(i + 1)),
+  );
 });
 
-it("explicitly limits oversized evidence rather than evicting aux and resurrecting deleted rows", async () => {
+it("holds one oversized page rather than wiping the thread", async () => {
   const h = seeded();
   const payload = "x".repeat(7 * 1024 * 1024);
   const loading = h.view.refresh();
-  h.next().respond([root, reply(payload, 2)]);
+  const page = Array.from({ length: 5 }, (_, index) => reply(payload, index + 2));
+  h.next().respond([root, ...page]);
   await loading;
-  for (let page = 2; page <= 5; page++) {
-    const more = h.view.loadMore();
-    h.next().respond([root, reply(payload, page + 1)]);
-    await more;
-  }
   expect(h.view.snapshot()).toMatchObject({
-    status: "error",
-    limited: true,
-    canLoadMore: false,
-    root: undefined,
-    replies: [],
+    status: "ready",
+    error: undefined,
+    root: { id: root.id },
   });
+  expect(h.view.snapshot().replies).toHaveLength(5);
 });
 
 // Sign this immutable evidence once at module setup, outside each test's clock.
@@ -1151,14 +1172,14 @@ it.each(["live", "read"])(
       expect(thread.events()).toContain(tombstone);
       expect(thread.events()).toHaveLength(1003);
 
-      // The cap still applies to messages, even after summary compaction.
+      // Past the budget a lone page is held rather than lost, tombstone included.
       thread.receive(overflow);
       expect(thread.view.snapshot()).toMatchObject({
-        status: "error",
-        limited: true,
-        root: undefined,
-        replies: [],
+        error: undefined,
+        root: { id: root.id },
       });
+      expect(thread.view.snapshot().replies).toHaveLength(999 + 998);
+      expect(thread.events()).toContain(tombstone);
     } finally {
       thread.view.dispose();
     }
@@ -1211,25 +1232,37 @@ it("retains one authorized summary per target with replay-independent timestamp 
   }
 });
 
-it("trips the live byte limit at exactly the whole-thread serialised size", async () => {
+it("evicts the oldest page when live replies outgrow the byte budget, never the thread being read", async () => {
   const h = seeded();
   const first = reply("first", 10);
+  const second = reply("second", 20);
   const loading = h.view.refresh();
   h.next().respond([root, first]);
   await loading;
+  const more = h.view.loadMore();
+  h.next().respond([root, second]);
+  await more;
   const limit = 32 * 1024 * 1024;
-  const sized = (length: number) => reply("x".repeat(length), 11);
-  const fits = sized(limit - byteSize([root, first, sized(0)]));
-  expect(byteSize([root, first, fits])).toBe(limit);
+  const sized = (length: number) => reply("x".repeat(length), 30);
+  const fits = sized(limit - byteSize([root, first, second, sized(0)]));
+  expect(byteSize([root, first, second, fits])).toBe(limit);
   h.traffic.receive([fits]);
-  expect(h.view.snapshot()).toMatchObject({ status: "ready", limited: false });
-  expect(h.view.snapshot().replies).toHaveLength(2);
-  h.traffic.receive([reply("y", 12)]);
   expect(h.view.snapshot()).toMatchObject({
-    status: "error",
-    limited: true,
-    replies: [],
+    status: "ready",
+    canLoadBack: false,
   });
+  expect(h.view.snapshot().replies).toHaveLength(3);
+  h.traffic.receive([reply("y", 40)]);
+  expect(h.view.snapshot()).toMatchObject({
+    status: "ready",
+    error: undefined,
+    canLoadBack: true,
+  });
+  expect(h.view.snapshot().replies.map((row) => row.content)).toEqual([
+    "second",
+    fits.content,
+    "y",
+  ]);
 });
 
 it("checks live overlays against retained thread targets after shared-cache eviction, without allowing orphan or denied targets", async () => {
