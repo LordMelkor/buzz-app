@@ -812,6 +812,10 @@ function ThreadMessages({
       )
     : undefined;
   const replyParent = useReplyTarget(session, scope, targetKey);
+  useEffect(() => {
+    view.pin(replyParent);
+    return () => view.pin(undefined);
+  }, [view, replyParent]);
   const resolveName = useChannelIdentityNames(session, channelId);
   const senderName = (row: ChannelMessage) => {
     const id = row.workflowOwnerId ?? row.authorId;
@@ -1646,6 +1650,7 @@ function ThreadMessages({
     if (openLatest) {
       positionedLatestRequest.current = latestRequest;
       restSheet();
+      if (detached) void view.latest();
       targetAnchor.current = undefined;
       olderAnchor.current = undefined;
       remounted.current = undefined;

@@ -1932,7 +1932,7 @@ it("reads nothing for a parent a read view holds but does not show", async () =>
   view.dispose();
 });
 
-it("holds an oversized page past the memory budget while a quiet failure still recovers", async () => {
+it("keeps the newest replies of an oversized page past the memory budget while a quiet failure still recovers", async () => {
   const rows = Array.from({ length: 12 }, (_, n) => filler(n));
   let down = false;
   const h = await setup((f) => {
@@ -1958,13 +1958,15 @@ it("holds an oversized page past the memory budget while a quiet failure still r
         ]),
       ),
     );
-    // The lone page is held, not dropped, and its failed read is still retried.
+    // Live growth divides the lone page, keeping its newest replies; its
+    // failed read is still retried.
     expect(view.snapshot()).toMatchObject({
       status: "loading",
       recovering: true,
       error: undefined,
     });
-    expect(view.snapshot().replies).toHaveLength(19);
+    expect(view.snapshot().replies.at(-1)?.createdAt).toBe(1008);
+    expect(view.snapshot().replies[0]?.createdAt).toBeGreaterThanOrEqual(1000);
     expect(recovery.snapshot().recovering).toBe(true);
     down = false;
     await vi.advanceTimersByTimeAsync(2000);
@@ -2161,6 +2163,189 @@ it("re-reads an evicted page without resurrecting a deletion or detaching a resi
   expect(ids(h).has(at(113).id)).toBe(false);
   expect(ids(h).has(at(162).id)).toBe(true);
 });
+
+it("applies a live deletion of a reply evicted earlier when its page is read again", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  const deleted = at(615);
+  expect(ids(h).has(deleted.id)).toBe(false);
+  h.traffic.receive([
+    signed(author, {
+      kind: 5,
+      content: "",
+      created_at: 8000,
+      tags: [["e", deleted.id]],
+    }),
+  ]);
+  await h.view.loadBack();
+  expect(ids(h).has(at(614).id)).toBe(true);
+  expect(ids(h).has(deleted.id)).toBe(false);
+});
+
+it("keeps the window when reading back never reaches its boundary, leaving Jump to latest available", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  const resident = ids(h);
+  rows.push(...Array.from({ length: 500 }, (_, n) => at(621 + n)));
+  const before = h.requests.length;
+  await h.view.loadBack();
+  expect(h.requests.slice(before)).toHaveLength(11);
+  expect(h.view.snapshot()).toMatchObject({
+    status: "ready",
+    canLoadBack: true,
+    error: undefined,
+  });
+  expect(ids(h)).toEqual(resident);
+  await h.view.latest();
+  expect(h.view.snapshot()).toMatchObject({ canLoadBack: false });
+  expect(ids(h).has(at(1120).id)).toBe(true);
+}, 30_000);
+
+it("divides the only resident page when live replies outgrow the budget, then reads its evicted half again", async () => {
+  const rows = Array.from({ length: 12 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  for (let n = 0; n < 5; n++) {
+    const big = message(author, channel, "x".repeat(1 << 20), 1000 + n, [
+      ["e", root.id, "", "reply"],
+    ]);
+    rows.push(big);
+    h.traffic.receive([big]);
+  }
+  const kept = h.view.snapshot().replies;
+  expect(kept.length).toBeLessThan(15);
+  expect(kept.at(-1)?.createdAt).toBe(1004);
+  expect(h.view.snapshot()).toMatchObject({ canLoadMore: true });
+  const cut = kept[0];
+  assert.exists(cut);
+  const before = h.requests.length;
+  await h.view.loadMore();
+  expect(h.requests.at(-1)?.[0]).toMatchObject({
+    until: cut.createdAt,
+    before_id: cut.id,
+  });
+  expect(h.requests.length - before).toBe(2);
+  for (const row of rows.slice(0, 12)) expect(ids(h).has(row.id)).toBe(true);
+}, 30_000);
+
+it("keeps the page being read when a live overlay fills a detached window", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  expect(ids(h).has(at(111).id)).toBe(true);
+  expect(ids(h).has(at(610).id)).toBe(true);
+  h.traffic.receive([
+    signed(author, {
+      kind: 40003,
+      created_at: 9000,
+      content: "x".repeat(4 * 1024 * 1024 - 100_000),
+      tags: [["e", at(300).id]],
+    }),
+  ]);
+  expect(ids(h).has(at(111).id)).toBe(true);
+  expect(ids(h).has(at(610).id)).toBe(false);
+  expect(h.view.snapshot()).toMatchObject({ canLoadBack: true });
+}, 30_000);
+
+it("admits a live reply that arrives while Jump to latest reads the newest page", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const serve = pager(rows);
+  let hold: Promise<void> | undefined;
+  const h = await setup(async (f) => {
+    const page = serve(f);
+    if (hold && f.thread_window && f.until === undefined) await hold;
+    return page;
+  });
+  await h.view.refresh();
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  let release!: () => void;
+  hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const before = h.requests.length;
+  const jump = h.view.latest();
+  await vi.waitFor(() => expect(h.requests.length).toBe(before + 2));
+  const late = at(700);
+  rows.push(late);
+  h.traffic.receive([late]);
+  release();
+  await jump;
+  expect(h.view.snapshot()).toMatchObject({ canLoadBack: false });
+  expect(ids(h).has(late.id)).toBe(true);
+  expect(ids(h).has(at(620).id)).toBe(true);
+}, 30_000);
+
+it("reopens at the newest page after a failed page read that Jump to latest waited behind", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  let down = false;
+  const serve = pager(rows);
+  const h = await setup((f) => {
+    if (down && f.thread_window) throw new TypeError("offline");
+    return serve(f);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  for (let page = 1; page <= 10; page++) await view.loadMore();
+  expect(view.snapshot()).toMatchObject({ canLoadBack: true });
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  try {
+    down = true;
+    void view.loadBack();
+    void view.latest();
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(view.snapshot()).toMatchObject({ recovering: true });
+    down = false;
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() =>
+      expect(view.snapshot()).toMatchObject({
+        status: "ready",
+        canLoadBack: false,
+        recovering: undefined,
+      }),
+    );
+    expect(view.snapshot().replies).toHaveLength(10);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+}, 30_000);
+
+it("keeps a reply being answered loaded through eviction until the target clears", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  h.view.pin(at(615).id);
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  expect(ids(h).has(at(615).id)).toBe(true);
+  expect(ids(h).has(at(618).id)).toBe(false);
+  h.view.pin(undefined);
+  expect(ids(h).has(at(615).id)).toBe(false);
+}, 30_000);
+
+it("withdraws a pinned reply once its deletion arrives", async () => {
+  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  h.view.pin(at(615).id);
+  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  h.traffic.receive([
+    signed(author, {
+      kind: 5,
+      content: "",
+      created_at: 8000,
+      tags: [["e", at(615).id]],
+    }),
+  ]);
+  expect(ids(h).has(at(615).id)).toBe(false);
+}, 30_000);
 
 it("fills an evicted page that a backdated reply grew, leaving no gap before the window", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
