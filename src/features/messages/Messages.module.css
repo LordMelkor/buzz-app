@@ -1141,6 +1141,9 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .readerBar:empty {
   display: none;
 }
+[data-contained-composer] .readerBar {
+  margin-block-start: calc(var(--sheet-header-height) + var(--space-3));
+}
 .threadHistoryFrame {
   position: relative;
   display: flex;
@@ -1184,6 +1187,13 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 /* Beside a docked workspace aside, as in .feed. */
 [data-aside-docked] .threadHistory {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
+}
+[data-contained-composer]
+  .readerBar
+  + [data-thread-history-frame]
+  > .threadHistory {
+  padding-top: var(--space-half);
+  scroll-padding-top: var(--space-half);
 }
 /* Compact gives conversations the window's full width, as list layouts do. */
 :where(html[data-message-density="compact"]) :is(.feed, .threadHistory) {
@@ -1260,6 +1270,9 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+.threadHistory [data-thread-rows] > ol {
+  padding-block-start: var(--thread-order-headroom, 0px);
 }
 /* A thread notice keeps its recovery aligned beneath its text. */
 .threadNotice {

@@ -81,12 +81,10 @@ export function MessageTimestamp({
   createdAt,
   visible = true,
   compact = false,
-  full = false,
 }: {
   createdAt: number;
   visible?: boolean;
   compact?: boolean;
-  full?: boolean;
 }) {
   useLocalDay();
   useClockPreference();
@@ -99,11 +97,9 @@ export function MessageTimestamp({
     <Tooltip content={fullDate} disableHoverablePopup>
       <time dateTime={date.toISOString()} style={{ cursor: "default" }}>
         <span aria-hidden="true">
-          {full
-            ? fullDate
-            : compact
-              ? formatCompactTime(createdAt)
-              : formatItemTimestamp(createdAt, { withTime: true })}
+          {compact
+            ? formatCompactTime(createdAt)
+            : formatItemTimestamp(createdAt, { withTime: true })}
         </span>
         {accessible}
       </time>

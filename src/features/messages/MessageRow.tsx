@@ -194,7 +194,6 @@ export type MessageRowProps = {
   compactAvatar?: boolean;
   viewer?: string | undefined;
   stackPrevious?: boolean;
-  dateWithTime?: boolean | undefined;
   stackNext?: boolean;
   alignViewer?: boolean;
 
@@ -297,7 +296,6 @@ function MessageRowContent({
   layout = "timeline",
   compactAvatar = false,
   viewer = session?.viewer,
-  dateWithTime,
   stackPrevious = layout === "continuation",
   stackNext = false,
   representedAgents,
@@ -1720,7 +1718,6 @@ function MessageRowContent({
                   <MessageTimestamp
                     createdAt={row.createdAt}
                     visible={showTime}
-                    full={dateWithTime ?? false}
                   />
                 )}
                 {!stackPrevious && canViewTranscript && taskCompleted && (

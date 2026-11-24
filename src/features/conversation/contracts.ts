@@ -239,10 +239,11 @@ export type ComposerAccessoryProps = Readonly<{
   openThread?: (() => boolean) | undefined;
   /** Return keyboard focus to a stable host control when a focused accessory retires. */
   onFocusedRemoval?: (() => void) | undefined;
-  /** Reader placement only. Supply an ordered list, or withdraw it with null. */
-  setOrder?: ((order: ThreadOrder | null) => boolean) | undefined;
-  /** Whether this reader currently displays this contribution's list. */
-  orderShown?: boolean | undefined;
+  /** Reader placement only. Supply a list or withdraw it with null. Returns
+   * the accepted request revision, or false if the request was refused. */
+  setOrder?: ((order: ThreadOrder | null) => number | false) | undefined;
+  /** The revision of this contribution's list currently displayed. */
+  orderRevision?: number | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
   /** False after contribution removal or the originating composer retires.

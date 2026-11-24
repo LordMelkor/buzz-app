@@ -70,7 +70,9 @@ async function setup(
   answer: (
     filter: ReadFilter,
   ) => readonly RelayEvent[] | Promise<readonly RelayEvent[]>,
-  raw?: (filters: ReadFilter[]) => Response | undefined,
+  raw?: (
+    filters: ReadFilter[],
+  ) => Response | undefined | Promise<Response | undefined>,
 ) {
   const requests: ReadFilter[][] = [];
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
@@ -82,7 +84,7 @@ async function setup(
       });
     const filters = JSON.parse(options?.body as string) as ReadFilter[];
     requests.push(filters);
-    const direct = raw?.(filters);
+    const direct = await raw?.(filters);
     if (direct) return direct;
     return Response.json((await Promise.all(filters.map(answer))).flat());
   });
@@ -3719,11 +3721,275 @@ it("hydrates every reaction when a plugin slice crosses the overlay limit", asyn
         place: order[15],
       },
     ),
-  ).toBe(true);
+  ).toBeTypeOf("number");
   await settled;
 
   expect(h.view.snapshot()).toMatchObject({ status: "ready" });
   expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(order);
   for (const row of h.view.snapshot().replies)
     expect(row.reactions[0]?.events).toHaveLength(readers.length);
+});
+
+function readGate() {
+  let resolve = () => {};
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+  return { promise, resolve };
+}
+
+function nextThreadRead(view: ReturnType<typeof createThreadView>["view"]) {
+  return new Promise<void>((resolve) => {
+    const off = view.subscribe(() => {
+      if (view.snapshot().status === "loading") return;
+      off();
+      resolve();
+    });
+  });
+}
+
+it("positions a ranked branch by its highest-ranking matching descendant", async () => {
+  const parent = at(1);
+  const child = message(author, channel, "ranked child", 103, [
+    ["e", root.id, "", "root"],
+    ["e", parent.id, "", "reply"],
+  ]);
+  const other = at(2);
+  const h = await setup(pager([parent, child, other]));
+  await h.view.refresh();
+  const settled = nextThreadRead(h.view);
+  h.view.setOrder(
+    {},
+    { ids: [child.id, other.id], complete: true, order: "ranked" },
+  );
+  await settled;
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([
+    parent.id,
+    child.id,
+    other.id,
+  ]);
+});
+
+it("rejects an ordered landing when admission discards the previously verified root", async () => {
+  const row = at(1);
+  const serve = pager([row]);
+  let admitRoot = true;
+  const { view } = createThreadView({
+    channelId: channel,
+    messageId: root.id,
+    relayAuthor: relay.pubkey,
+    reader: {
+      async read(filters) {
+        return filters.flatMap(serve);
+      },
+    },
+    admitTarget: (events) =>
+      admitRoot ? events : events.filter((event) => event.id !== root.id),
+    seed: root,
+    local: undefined,
+    canAccess: () => true,
+    visible: (events) => events,
+    admit: (events) => events,
+    notify: (listener) => listener(),
+  });
+  await view.refresh();
+  expect(view.snapshot().root?.id).toBe(root.id);
+  admitRoot = false;
+  const settled = nextThreadRead(view);
+  view.setOrder({}, { ids: [row.id], complete: true, order: "ranked" });
+  await settled;
+
+  expect(view.snapshot()).toMatchObject({
+    status: "error",
+    root: undefined,
+    replies: [],
+    ordered: undefined,
+    canLoadMore: false,
+    canLoadBack: false,
+  });
+  view.dispose();
+});
+
+it("clears an empty ordered list into the newest native page", async () => {
+  const rows = Array.from({ length: 60 }, (_, index) => at(index + 1));
+  const h = await setup(pager(rows));
+  const view = h.view;
+  await view.refresh();
+  const owner = {};
+  const installed = nextThreadRead(view);
+  view.setOrder(owner, { ids: [], complete: true, order: "ascending" });
+  await installed;
+  expect(view.snapshot().replies).toHaveLength(0);
+
+  const cleared = nextThreadRead(view);
+  view.setOrder(owner, null);
+  await cleared;
+  expect(view.snapshot().ordered).toBeUndefined();
+  expect(view.snapshot().replies.map((row) => row.id)).toEqual(
+    rows.slice(-10).map((row) => row.id),
+  );
+  view.dispose();
+});
+
+it("jumps to the newest matching slice even after an ordered list was placed at an older reply", async () => {
+  const rows = Array.from({ length: 70 }, (_, index) => at(index + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  const installed = nextThreadRead(h.view);
+  h.view.setOrder(
+    {},
+    {
+      ids: rows.map((row) => row.id),
+      complete: true,
+      order: "ascending",
+      place: at(20).id,
+    },
+  );
+  await installed;
+  expect(h.view.snapshot().canLoadMore).toBe(true);
+
+  await h.view.latest();
+  expect(h.view.snapshot().replies.at(-1)?.id).toBe(at(70).id);
+  expect(h.view.snapshot().canLoadMore).toBe(false);
+});
+
+it("selects an already resident ordered reply without replacing the resident page", async () => {
+  const rows = Array.from({ length: 65 }, (_, index) => at(index + 1));
+  const h = await setup(pager(rows));
+  await h.view.refresh();
+  const installed = nextThreadRead(h.view);
+  h.view.setOrder(
+    {},
+    { ids: rows.map((row) => row.id), complete: true, order: "ascending" },
+  );
+  await installed;
+  const before = h.view.snapshot().replies.map((row) => row.id);
+
+  expect(await h.view.retarget(at(60).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(h.view.snapshot().target?.id).toBe(at(60).id);
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(before);
+});
+
+it("leaves the committed ordered page unchanged when an unloaded in-list retarget is cancelled", async () => {
+  const rows = Array.from({ length: 65 }, (_, index) => at(index + 1));
+  const serve = pager(rows);
+  const batchRequested = readGate();
+  const release = readGate();
+  const h = await setup(async (filter) => {
+    if (filter.ids?.includes(at(2).id) && filter.ids.length > 1) {
+      batchRequested.resolve();
+      await release.promise;
+    }
+    return serve(filter);
+  });
+  await h.view.refresh();
+  const installed = nextThreadRead(h.view);
+  h.view.setOrder(
+    {},
+    { ids: rows.map((row) => row.id), complete: true, order: "ascending" },
+  );
+  await installed;
+  const before = h.view.snapshot().replies.map((row) => row.id);
+  const cancel = new AbortController();
+  const pending = h.view.retarget(at(2).id, cancel.signal);
+  await batchRequested.promise;
+  cancel.abort();
+  release.resolve();
+  expect(await pending).toBe("cancelled");
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(before);
+});
+
+it("does not deliver a rejected ordered ID's overlays to another session observer", async () => {
+  const otherRoot = at(1);
+  const foreign = message(author, channel, "other thread reply", 103, [
+    ["e", otherRoot.id, "", "reply"],
+  ]);
+  const accepted = at(2);
+  const reaction = signed(viewer, {
+    kind: 7,
+    created_at: 104,
+    content: "+",
+    tags: [["e", foreign.id]],
+  });
+  const serve = pager([accepted]);
+  const h = await setup((filter) => {
+    if (filter.ids?.includes(foreign.id)) return [foreign, ...serve(filter)];
+    if (filter["#e"]?.includes(foreign.id)) return [reaction];
+    return serve(filter);
+  });
+  await h.view.refresh();
+  h.traffic.receive([foreign]);
+  const observer = h.session.observe([
+    { kinds: [7], "#e": [foreign.id], limit: 1 },
+  ]);
+  const installed = nextThreadRead(h.view);
+  h.view.setOrder(
+    {},
+    { ids: [foreign.id, accepted.id], complete: true, order: "ranked" },
+  );
+  await installed;
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([accepted.id]);
+  expect(observer.snapshot().events).not.toContainEqual(reaction);
+  observer.dispose();
+});
+
+it("keeps the old committed order revision and rows until a replacement succeeds", async () => {
+  const old = at(1);
+  const replacement = at(2);
+  const serve = pager([old, replacement]);
+  let rejected = false;
+  const readStarted = readGate();
+  const release = readGate();
+  const h = await setup(serve, async (filters) => {
+    if (
+      !rejected ||
+      !filters.some((filter) => filter.ids?.includes(replacement.id))
+    )
+      return;
+    readStarted.resolve();
+    await release.promise;
+    return Response.json({ invalid: true });
+  });
+  await h.view.refresh();
+  const owner = {};
+  const initial = nextThreadRead(h.view);
+  const originalRevision = h.view.setOrder(owner, {
+    ids: [old.id],
+    complete: true,
+    order: "descending",
+  });
+  await initial;
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([old.id]);
+
+  rejected = true;
+  const settled = nextThreadRead(h.view);
+  const replacementRevision = h.view.setOrder(owner, {
+    ids: [replacement.id],
+    complete: true,
+    order: "ascending",
+  });
+  await readStarted.promise;
+  const registered = h.view.snapshot().ordered;
+  const before = h.view.snapshot().replies.map((row) => row.id);
+  release.resolve();
+  await settled;
+  expect(h.view.snapshot().status).toBe("error");
+  expect(before).toEqual([old.id]);
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([old.id]);
+  expect(replacementRevision).not.toBe(originalRevision);
+  expect(registered).toMatchObject({ revision: originalRevision });
+  expect(h.view.snapshot().ordered).toMatchObject({
+    revision: originalRevision,
+  });
+
+  rejected = false;
+  await h.view.refresh();
+  expect(h.view.snapshot().ordered).toMatchObject({
+    revision: replacementRevision,
+  });
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([
+    replacement.id,
+  ]);
 });

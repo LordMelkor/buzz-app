@@ -143,7 +143,7 @@ export type ThreadOrder = Readonly<{
   place?: string | undefined;
   order: "ascending" | "descending" | "ranked";
 }>;
-type OrderedSource = { owner: object; spec: ThreadOrder };
+type OrderedSource = { owner: object; spec: ThreadOrder; revision: number };
 type OrderedWindow = {
   source: OrderedSource;
   first: number;
@@ -160,7 +160,7 @@ function orderRange(
   const { ids, order } = source.spec;
   if (current?.source === source && kind === "refresh")
     return { ...current, ranks: new Map(current.ranks) };
-  const index = ids.indexOf(place ?? "");
+  const index = kind === "latest" ? -1 : ids.indexOf(place ?? "");
   const opening =
     order === "ascending" ? Math.max(0, ids.length - INITIAL_WINDOW_SIZE) : 0;
   const half = PAGE_SIZE / 2;
@@ -183,6 +183,31 @@ function orderRange(
     end,
     ranks: new Map(ids.slice(first, end).map((id, rank) => [id, rank])),
   };
+}
+
+function orderReplies(
+  replies: readonly ChannelMessage[],
+  ranks: ReadonlyMap<string, number>,
+  unranked: number,
+) {
+  const byId = new Map(replies.map((reply) => [reply.id, reply]));
+  const ancestors = new Map<string, number>();
+  for (const [id, rank] of ranks) {
+    const seen = new Set([id]);
+    let parent = byId.get(id)?.replyParentId;
+    while (parent && byId.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      if (!ranks.has(parent))
+        ancestors.set(
+          parent,
+          Math.min(rank, ancestors.get(parent) ?? Infinity),
+        );
+      parent = byId.get(parent)?.replyParentId;
+    }
+  }
+  const rankOf = (row: ChannelMessage) =>
+    ranks.get(row.id) ?? ancestors.get(row.id) ?? unranked;
+  return [...replies].sort((a, b) => rankOf(a) - rankOf(b));
 }
 
 export type ThreadSnapshot = Readonly<{
@@ -267,7 +292,11 @@ export type ThreadView = {
   loadBack(): Promise<void>;
   /** Strict windows: reopen at the newest page when newer pages were evicted. */
   latest(): Promise<void>;
-  setOrder?(owner: object, spec: ThreadOrder | null, place?: string): boolean;
+  setOrder?(
+    owner: object,
+    spec: ThreadOrder | null,
+    place?: string,
+  ): number | false;
   /** Keep this reply loaded through eviction until it is cleared with
    * `undefined`: the parent of a reply being written. */
   pin(id: string | undefined): void;
@@ -405,6 +434,7 @@ export function createThreadView({
   let hasMore = false;
   /** A size bound evicted a page: the window is full, whatever its page count. */
   let filled = false;
+  let orderRevision = 0;
   let orderedSource: OrderedSource | undefined;
   let orderedWindow: OrderedWindow | undefined;
   const sentInOrder = new Set<string>();
@@ -587,7 +617,7 @@ export function createThreadView({
    * after it: `true`, or the frontier to read to. */
   let older: (() => number) | boolean = false;
   /** A window move requested while a read runs or a quiet failure waits. */
-  let queued: false | "back" | "latest" = false;
+  let queued: false | "back" | "latest" | { anchor: string } = false;
   /** The read that failed transiently, which session recovery retries. */
   let failed: "refresh" | "older" | undefined;
   /** The read running is one for a missing parent, or `null` once the relay
@@ -612,6 +642,31 @@ export function createThreadView({
   let owners = new Map<string, string | undefined>();
   // Resumed rows re-verified against a changed owner, kept stable per verdict.
   const reattributed = new WeakMap<ChannelMessage, ChannelMessage>();
+  function overlayClosure<T extends EventData>(
+    events: readonly T[],
+    relatedIds: ReadonlySet<string>,
+    evicted?: ReadonlySet<string>,
+  ) {
+    const result = new Map<string, T>();
+    for (let hop = 0; hop < 2; hop++) {
+      for (const event of events) {
+        if (!AUX.has(event.kind) || result.has(event.id)) continue;
+        const deletion = event.kind === 5 || event.kind === 9005;
+        if (
+          event.tags.some(
+            ([name, value]) =>
+              name === "e" &&
+              (relatedIds.has(value ?? "") ||
+                result.has(value ?? "") ||
+                (deletion && evicted?.has(value ?? ""))),
+          )
+        ) {
+          result.set(event.id, event);
+        }
+      }
+    }
+    return result.values();
+  }
   function related<T extends EventData>(
     events: readonly T[],
     selectedId = exact ? messageId : undefined,
@@ -633,23 +688,8 @@ export function createThreadView({
       ),
     ]);
     const result = new Map(rows.map((event) => [event.id, event]));
-    // Aux closure includes deletion of an auxiliary, not just direct row overlays.
-    for (let hop = 0; hop < 2; hop++) {
-      for (const event of events) {
-        if (!AUX.has(event.kind) || result.has(event.id)) continue;
-        const deletion = event.kind === 5 || event.kind === 9005;
-        if (
-          event.tags.some(
-            ([name, value]) =>
-              name === "e" &&
-              (ids.has(value ?? "") || (deletion && evicted.has(value ?? ""))),
-          )
-        ) {
-          result.set(event.id, event);
-          ids.add(event.id);
-        }
-      }
-    }
+    for (const event of overlayClosure(events, ids, evicted))
+      result.set(event.id, event);
     return [...result.values()];
   }
   function union(...batches: readonly (readonly RelayEvent[])[]) {
@@ -728,7 +768,7 @@ export function createThreadView({
       remote.map((event) => [event.id, event as EventData]),
     );
     for (const item of operations) inputs.set(item.event.id, item.event);
-    if (orderedSource)
+    if (orderedWindow)
       for (const item of operations)
         if (isThreadContent(item.event)) sentInOrder.add(item.event.id);
     const deliveries = new Map(operations.map((item) => [item.event.id, item]));
@@ -842,7 +882,9 @@ export function createThreadView({
           : !byId.has(row.id) || inWindow.has(row.id)),
     );
     const cutSecond =
-      mode === "older" && lo > 0 ? starts[lo]?.created_at : undefined;
+      !orderedWindow && mode === "older" && lo > 0
+        ? starts[lo]?.created_at
+        : undefined;
     const cutKeep = new Set<string>();
     if (
       cutSecond !== undefined &&
@@ -865,19 +907,19 @@ export function createThreadView({
         )
           keepRow(row.id);
     }
-    const nextReplies = (
+    const chronological = (
       cutKeep.size
         ? windowReplies.filter((row) => cutKeep.has(row.id))
         : windowReplies
     ).sort(compareMessages);
     const source = orderedWindow?.source;
-    if (orderedWindow) {
-      const { ranks } = orderedWindow;
-      const unranked = source?.spec.order === "descending" ? -1 : Infinity;
-      nextReplies.sort(
-        (a, b) => (ranks.get(a.id) ?? unranked) - (ranks.get(b.id) ?? unranked),
-      );
-    }
+    const nextReplies = orderedWindow
+      ? orderReplies(
+          chronological,
+          orderedWindow.ranks,
+          orderedWindow.source.spec.order === "descending" ? -1 : Infinity,
+        )
+      : chronological;
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
     let nextRoot = !rootUnavailable
@@ -945,7 +987,8 @@ export function createThreadView({
     if (queued) {
       const kind = queued;
       queued = false;
-      void run(kind);
+      if (typeof kind === "string") void run(kind);
+      else void run("anchor", false, undefined, false, kind.anchor);
     } else if (older) {
       const through = older === true ? undefined : older;
       older = false;
@@ -1092,9 +1135,9 @@ export function createThreadView({
     stage(rows);
     const direct = await overlays;
     signal.throwIfAborted();
-    let evidence = union(rows, related(direct, ids[0]));
-    stage(evidence);
     const rowIds = new Set(rows.map((row) => row.id));
+    let evidence = union(rows, [...overlayClosure(direct, rowIds)]);
+    stage(evidence);
     const overlayIds = union(remote, evidence)
       .filter(
         (event) =>
@@ -1103,13 +1146,16 @@ export function createThreadView({
       )
       .map((event) => event.id);
     for (let index = 0; index < overlayIds.length; index += 500) {
+      const batch = overlayIds.slice(index, index + 500);
       const tombstones = await readOverlays({
         kinds: [5, 9005],
-        "#e": overlayIds.slice(index, index + 500),
+        "#e": batch,
         limit: 500,
       });
       signal.throwIfAborted();
-      evidence = union(evidence, related(tombstones, ids[0]));
+      evidence = union(evidence, [
+        ...overlayClosure(tombstones, new Set(batch)),
+      ]);
     }
     const stagedIds = new Set(evidence.map((event) => event.id));
     return union(
@@ -1245,6 +1291,8 @@ export function createThreadView({
     patch?: Partial<ThreadSnapshot>,
   ) {
     rootUnavailable = true;
+    orderedSource = orderedWindow = undefined;
+    sentInOrder.clear();
     rewind();
     if (deferredRevision === selectionRevision) targetStatus = "ready";
     publish({ canLoadMore: false, canLoadBack: false, ...patch });
@@ -1289,6 +1337,7 @@ export function createThreadView({
       orderedSource = undefined;
     }
     orderedWindow = undefined;
+    sentInOrder.clear();
     mode = "older";
     ({ starts, lo, pages, hasMore } = anchored);
     filled = false;
@@ -1497,20 +1546,31 @@ export function createThreadView({
     signal.addEventListener("abort", cancel, { once: true });
     selectionController = owned;
     try {
-      const result = await readTarget(id, owned, rootId, true);
+      const resident =
+        orderedWindow?.ranks.has(id) &&
+        snapshot.replies.some((reply) => reply.id === id);
+      const result = resident
+        ? "selected"
+        : await readTarget(id, owned, rootId, true);
       if (disposed || owned.signal.aborted || selectionController !== owned)
         return "cancelled";
       if (result !== "selected") return result;
       const targetEvent = remote.find((event) => event.id === id);
-      if (orderedSource?.spec.ids.includes(id)) {
-        await run("anchor", false, undefined, false, id);
-        if (disposed || owned.signal.aborted || selectionController !== owned)
-          return "cancelled";
+      const source = orderedWindow?.source ?? orderedSource;
+      if (source?.spec.ids.includes(id)) {
+        orderedSource = source;
+        if (!resident) {
+          await run("anchor", false, undefined, false, id, owned);
+          if (disposed || owned.signal.aborted || selectionController !== owned)
+            return "cancelled";
+          if (snapshot.status === "error") return "error";
+          if (!snapshot.replies.some((reply) => reply.id === id))
+            return "unavailable";
+        } else if (controller) {
+          stopRun();
+        }
       }
-      const hides =
-        !!orderedSource &&
-        id !== rootId &&
-        !orderedSource.spec.ids.includes(id);
+      const hides = !!source && id !== rootId && !source.spec.ids.includes(id);
       const needsAnchor =
         mode !== "legacy" &&
         !subthreadId &&
@@ -1538,7 +1598,6 @@ export function createThreadView({
           if (outcome === "cancelled") return "cancelled";
           if (outcome === "root-unavailable") {
             stopRun();
-            orderedSource = orderedWindow = undefined;
             failRootUnavailable(undefined, {
               status: "error",
               error: "The original thread message is unavailable.",
@@ -1605,6 +1664,7 @@ export function createThreadView({
     /** For a missing parent, not a person: see `advance`. */
     sought = false,
     anchorTarget?: string,
+    selection?: AbortController,
   ) {
     if (disposed) return;
     const replace = kind === "refresh";
@@ -1641,6 +1701,10 @@ export function createThreadView({
     const asked =
       kind === "more" ? "older" : kind === "back" ? "back" : "refresh";
     const owned = new AbortController();
+    const cancelSelection = () => owned.abort();
+    selection?.signal.addEventListener("abort", cancelSelection, {
+      once: true,
+    });
     controller = owned;
     if (seek !== null) seek = sought ? owned : undefined;
     // A read for a missing parent yields to the reads a person waits on.
@@ -1653,7 +1717,10 @@ export function createThreadView({
     // it supersedes still completes against the replies held across the drop.
     if (established) dropped = false;
     const active = () =>
-      !disposed && !owned.signal.aborted && controller === owned;
+      !disposed &&
+      !owned.signal.aborted &&
+      controller === owned &&
+      (!selection || selectionController === selection);
     // Pages [first, first + count) are read from their recorded starts.
     const first = {
       refresh: lo,
@@ -1914,6 +1981,11 @@ export function createThreadView({
           admittingOrder = undefined;
         }
         if (!active() || orderedSource !== source) return;
+        if (!hasValidRoot(accepted) || !snapshot.root) {
+          failRootUnavailable(deferredExactTarget?.revision);
+          throw new Error("The original thread message is unavailable.");
+        }
+        if (orderedWindow?.source !== source) sentInOrder.clear();
         orderedWindow = range;
         shown = undefined;
         rootUnavailable = false;
@@ -1985,7 +2057,6 @@ export function createThreadView({
       // A strict refresh at the window's newest end re-reads from it. Live
       // replay covers minutes, not a long disconnect, so keep paging until a
       // reply kept across the drop is reached.
-      orderedWindow = undefined;
       const kept = replace ? (held ?? unverified()) : new Set<string>();
       let reached = !kept.size;
       let more = false;
@@ -2198,6 +2269,10 @@ export function createThreadView({
         }
         fetched = related(admitted);
       }
+      if (orderedWindow) {
+        orderedWindow = undefined;
+        sentInOrder.clear();
+      }
       // A bounded response cannot retract observed evidence. Retain known edits,
       // tombstones and live rows even when a later finite read omits them. Replies
       // the re-read never reached sit past a gap it cannot show; those go, with
@@ -2295,6 +2370,8 @@ export function createThreadView({
             queued !== "latest"
           )
             queued = kind;
+          else if (kind === "anchor" && anchorTarget && !queued)
+            queued = { anchor: anchorTarget };
           publishStatus({});
         } else if (sought && !rootUnavailable) {
           // Nobody asked for this read: its failure shows only as the parent
@@ -2324,11 +2401,18 @@ export function createThreadView({
     } finally {
       // Stops a read started alongside another that the run ended without.
       owned.abort();
+      selection?.signal.removeEventListener("abort", cancelSelection);
       if (controller === owned) {
         staged = [];
         arrivals = [];
         controller = undefined;
-        if (again && !disposed) {
+        if (selection?.signal.aborted && snapshot.status === "loading")
+          publishStatus({
+            status: "ready",
+            error: undefined,
+            readKind: undefined,
+          });
+        if (again && !controller && !disposed) {
           const established = again === "established";
           again = false;
           void run("refresh", established);
@@ -2463,26 +2547,24 @@ export function createThreadView({
         )
           return false;
         if (!spec && !ownerInView) return false;
+        const revision = ++orderRevision;
         orderedSource = spec
           ? {
               owner,
+              revision,
               spec: {
                 ...spec,
+                place: place ?? spec.place,
                 ids: [...new Set(spec.ids)].filter(
                   (id) => id !== rootId && /^[0-9a-f]{64}$/.test(id),
                 ),
               },
             }
           : undefined;
-        sentInOrder.clear();
         stopRun();
-        if (!spec && orderedWindow) {
-          orderedWindow = undefined;
-          rewind();
-          publish({ status: "loading", direction: undefined, ...paging() });
-        }
+        if (!spec && orderedWindow) rewind();
         void run("anchor", false, undefined, false, place);
-        return true;
+        return revision;
       },
       pin(id: string | undefined) {
         if (pinned === id) return;

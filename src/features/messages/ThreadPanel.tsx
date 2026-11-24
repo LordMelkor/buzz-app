@@ -168,7 +168,7 @@ const THREAD_FAILED = "This thread didn’t load.";
  * rows, and a view over its memory limit or missing its root has dropped them. */
 function countsArrivals(snapshot: ThreadSnapshot) {
   if (snapshot.canLoadBack) return false;
-  if (snapshot.direction !== "older")
+  if (snapshot.ordered || snapshot.direction !== "older")
     return snapshot.status === "ready" && !snapshot.canLoadMore;
   if (snapshot.resumed) return false;
   return (
@@ -615,6 +615,17 @@ function OwnedThreadPanel({
     <MessageLoading label="Loading thread…" placeholders={false} />
   );
 }
+function atLatestEdge(
+  { scrollTop, scrollHeight, clientHeight }: HTMLElement,
+  newestAtTop: boolean,
+  needsPage: boolean,
+) {
+  if (needsPage) return false;
+  return newestAtTop
+    ? scrollTop < 80
+    : scrollHeight - clientHeight - scrollTop < 80;
+}
+
 function ThreadMessages({
   intro,
   trailing,
@@ -735,6 +746,12 @@ function ThreadMessages({
   const strict = snapshot.direction === "older";
   const walked = !snapshot.canLoadMore || snapshot.limited;
   const detached = strict && !!snapshot.canLoadBack;
+  const newestAtTop = order === "descending";
+  const latestNeedsPage = ordered
+    ? newestAtTop
+      ? !!snapshot.canLoadBack
+      : snapshot.canLoadMore
+    : detached;
   const complete = countsArrivals(snapshot);
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
@@ -939,6 +956,8 @@ function ThreadMessages({
     complete,
   });
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const orderedJump = useRef<typeof ordered>(undefined);
+  const positionedOrder = useRef<typeof ordered>(undefined);
   const [newMessageCount, setNewMessageCount] = useState(0);
   useEffect(
     () => () => {
@@ -1051,15 +1070,20 @@ function ThreadMessages({
     captureResizePosition();
     const element = scroller.current;
     if (element) {
-      const bottom =
-        element.scrollHeight - element.clientHeight - element.scrollTop < 80;
-      setShowJumpToLatest(!bottom || detached);
-      if (bottom) setNewMessageCount(0);
+      const latest = atLatestEdge(element, newestAtTop, latestNeedsPage);
+      setShowJumpToLatest(!latest);
+      if (latest) setNewMessageCount(0);
     }
     readingSettled.current = true;
     readingPositioned(scroller.current);
     navigation?.complete({ status: "opened" });
-  }, [captureResizePosition, detached, navigation, selectedOffset]);
+  }, [
+    captureResizePosition,
+    newestAtTop,
+    latestNeedsPage,
+    navigation,
+    selectedOffset,
+  ]);
   const prepareTarget = useCallback(() => {
     follow.current = false;
   }, []);
@@ -1792,17 +1816,32 @@ function ThreadMessages({
     // An exact target holds its own place through a page: a second anchor
     // would correct for the same page again.
     if (targetAnchor.current !== undefined) olderAnchor.current = undefined;
+    const orderChanged = positionedOrder.current !== ordered;
+    if (orderChanged) {
+      positionedOrder.current = ordered;
+      element.style.removeProperty("--thread-order-headroom");
+    }
     if (olderAnchor.current) {
       const anchor = olderAnchor.current;
       const added = tree
         .ancestors(anchor.id)
         .filter((id) => !anchor.ancestors.includes(id));
-      if (added.every((id) => expanded.has(id))) {
+      if (ordered || added.every((id) => expanded.has(id))) {
         const row = [
           ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
         ].find((row) => row.dataset.messageId === anchor.id);
         if (row) {
-          correctScrollTop(element, contentTop(row) - anchor.top);
+          const drift = contentTop(row) - anchor.top;
+          const headroom = Math.max(0, -(element.scrollTop + drift));
+          if (ordered && orderChanged && headroom)
+            element.style.setProperty(
+              "--thread-order-headroom",
+              `${headroom}px`,
+            );
+          correctScrollTop(
+            element,
+            drift + (ordered && orderChanged ? headroom : 0),
+          );
           // The scroll this correction reports is not the reader's either. A
           // reader who asked for the page had left any placed line.
           if (!anchor.following && lineTop.current === undefined)
@@ -1877,6 +1916,17 @@ function ThreadMessages({
         element.focus({ preventScroll: true });
     }
     if (follow.current) element.scrollTop = element.scrollHeight;
+    if (orderedJump.current && snapshot.status !== "loading") {
+      if (
+        orderedJump.current === ordered &&
+        snapshot.status === "ready" &&
+        !latestNeedsPage
+      ) {
+        element.style.removeProperty("--thread-order-headroom");
+        element.scrollTop = newestAtTop ? 0 : element.scrollHeight;
+      }
+      orderedJump.current = undefined;
+    }
     positioned.current = true;
     if (!routePending) {
       setInitialPositioned(true);
@@ -1885,10 +1935,9 @@ function ThreadMessages({
     if (jumpingToLatest.current || pendingSendLatest.current) {
       setShowJumpToLatest(false);
     } else {
-      const bottom =
-        element.scrollHeight - element.clientHeight - element.scrollTop < 80;
-      setShowJumpToLatest(!bottom || detached);
-      if (bottom) setNewMessageCount(0);
+      const latest = atLatestEdge(element, newestAtTop, latestNeedsPage);
+      setShowJumpToLatest(!latest);
+      if (latest) setNewMessageCount(0);
     }
     captureResizePosition();
   }, [
@@ -1903,6 +1952,9 @@ function ThreadMessages({
     snapshot.target,
     walked,
     detached,
+    ordered,
+    latestNeedsPage,
+    newestAtTop,
     snapshot.direction,
     snapshot.root,
     messageId,
@@ -2052,11 +2104,17 @@ function ThreadMessages({
     if (ordered) {
       olderAnchor.current = undefined;
       follow.current = false;
-      void view.latest().then(() => {
-        if (scroller.current === element)
-          element.scrollTop = order === "descending" ? 0 : element.scrollHeight;
-      });
+      targetAnchor.current = undefined;
+      if (latestNeedsPage) {
+        orderedJump.current = ordered;
+        void view.latest();
+      } else {
+        element.style.removeProperty("--thread-order-headroom");
+        element.scrollTop = newestAtTop ? 0 : element.scrollHeight;
+        captureResizePosition();
+      }
       setShowJumpToLatest(false);
+      setNewMessageCount(0);
       return;
     }
     if (detached) void view.latest();
@@ -2220,7 +2278,6 @@ function ThreadMessages({
             media={session.media}
             onOpenLink={onOpenLink}
             canOpenLink={canOpenLink}
-            dateWithTime={ranked}
             day={!inside && day}
             layout={continuation ? "continuation" : "thread"}
             compactAvatar={depth > 0}
@@ -2582,7 +2639,8 @@ function ThreadMessages({
       : (rows.slice(index).find(keep) ??
         rows.slice(0, index).reverse().find(keep));
     const id = spec?.place ?? row?.dataset.messageId;
-    if (!view.setOrder(owner, spec, id)) return false;
+    const revision = view.setOrder(owner, spec, id);
+    if (!revision) return false;
     targetAnchor.current = undefined;
     lineTop.current = undefined;
     follow.current = false;
@@ -2593,7 +2651,7 @@ function ThreadMessages({
           ancestors: tree.ancestors(id),
         }
       : undefined;
-    return true;
+    return revision;
   };
   const readerRoot =
     resolvedRoot ??
@@ -2633,7 +2691,7 @@ function ThreadMessages({
           registry={extensions.accessories}
           placement="reader"
           className={styles.readerBar}
-          readerOrder={{ owner: ordered?.owner, set: setReaderOrder }}
+          readerOrder={{ committed: ordered, set: setReaderOrder }}
           session={session}
           scope={scope}
           channelId={channelId}
@@ -2687,9 +2745,7 @@ function ThreadMessages({
                 previous.contentHeight !== element.scrollHeight)
             )
               return;
-            const bottom =
-              element.scrollHeight - element.clientHeight - element.scrollTop <
-              80;
+            const latest = atLatestEdge(element, newestAtTop, latestNeedsPage);
             if (jumpingToLatest.current || pendingSendLatest.current) return;
             captureResizePosition();
             if (element.scrollTop !== lineTop.current) {
@@ -2706,13 +2762,13 @@ function ThreadMessages({
               )
                 olderAnchor.current.following = true;
               follow.current =
-                bottom &&
-                !detached &&
+                !ordered &&
+                latest &&
                 (!olderAnchor.current || olderAnchor.current.following);
               lineTop.current = undefined;
             }
-            setShowJumpToLatest(!bottom || detached);
-            if (bottom) setNewMessageCount(0);
+            setShowJumpToLatest(!latest);
+            if (latest) setNewMessageCount(0);
             loadOlder();
             loadNewer();
           }}

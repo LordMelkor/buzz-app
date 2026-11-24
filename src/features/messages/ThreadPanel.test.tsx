@@ -4055,3 +4055,85 @@ it("keeps detached scrolling off follow and scrolls to bottom only after latest 
   ).toBeNull();
   expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
 });
+
+it.each([
+  ["descending", 0, 3400, false, true],
+  ["ascending", 3400, 3400, true, true],
+] as const)(
+  "shows Jump to latest at the correct edge of a %s list",
+  (order, latestTop, detachedTop, more, back) => {
+    const h = messagesHarness();
+    const reply = {
+      ...row,
+      id: "a".repeat(64),
+      threadRootId: row.id,
+      replyParentId: row.id,
+    };
+    h.snapshot.replies = [reply];
+    h.snapshot.direction = "forward";
+    h.snapshot.ordered = {
+      owner: {},
+      revision: 1,
+      spec: { ids: [reply.id], complete: true, order },
+    };
+    const section = h.render();
+    const jump = () =>
+      within(section).queryByRole("button", { name: "Jump to latest" });
+
+    h.scroll(latestTop);
+    expect(jump()).toBeNull();
+
+    h.snapshot.canLoadMore = more;
+    h.snapshot.canLoadBack = back;
+    h.render();
+    h.scroll(detachedTop);
+    expect(jump()).toBeVisible();
+
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Jump to latest" }),
+    );
+    expect(h.view.latest).toHaveBeenCalledOnce();
+    h.resize(5400);
+    h.snapshot.replies = [
+      { ...reply, content: "Latest matching reply", id: "b".repeat(64) },
+    ];
+    h.snapshot.canLoadMore = false;
+    h.snapshot.canLoadBack = false;
+    h.render();
+    expect(h.element.scrollTop).toBe(order === "descending" ? 0 : 4800);
+    expect(jump()).toBeNull();
+  },
+);
+
+it("holds an ordered reply when its branch gains a different displayed parent", () => {
+  const h = messagesHarness();
+  const original = threadReply("d", row.id);
+  const parent = threadReply("b", original.id);
+  const reply = threadReply("c", parent.id);
+  h.snapshot.direction = "forward";
+  h.snapshot.canLoadBack = true;
+  h.snapshot.ordered = {
+    owner: {},
+    revision: 1,
+    spec: { ids: [reply.id], complete: true, order: "ascending" },
+  };
+  h.snapshot.replies = [original, parent, reply];
+  const layout = [original.id, parent.id, reply.id];
+  layOutRows(layout);
+  h.resize(25000);
+  h.render();
+  h.scroll(4000);
+  expect(screen.queryByText(/earlier reply unavailable/i)).toBeNull();
+  fireEvent.wheel(h.element, { deltaY: -30 });
+  expect(h.view.loadBack).toHaveBeenCalledOnce();
+
+  h.snapshot.status = "loading";
+  h.render();
+  h.snapshot.status = "ready";
+  h.snapshot.canLoadBack = false;
+  layout.shift();
+  h.snapshot.replies = [parent, reply];
+  h.render();
+  expect(screen.getByText(/earlier reply unavailable/i)).toBeVisible();
+  expect(h.element.scrollTop).toBe(2000);
+});

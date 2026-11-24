@@ -15,11 +15,11 @@ import type {
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 
 type ReaderOrder = {
-  owner: object | undefined;
+  committed?: { owner: object; revision: number } | undefined;
   set(
     owner: object,
     order: Parameters<NonNullable<ComposerAccessoryProps["setOrder"]>>[0],
-  ): boolean;
+  ): number | false;
 };
 export function ComposerAccessories({
   registry,
@@ -158,7 +158,11 @@ const OwnedAccessory = memo(function OwnedAccessory({
       {...props}
       {...commands}
       canOpen={canOpen}
-      orderShown={readerOrder ? readerOrder.owner === entry : undefined}
+      orderRevision={
+        readerOrder?.committed?.owner === entry
+          ? readerOrder.committed.revision
+          : undefined
+      }
     />
   ) : (
     (props.renderMessageSummary?.() ?? null)
