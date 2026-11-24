@@ -3255,6 +3255,7 @@ export function createRelaySession(
           settings?.signal?.throwIfAborted();
           // A capped raw target/overlay read cannot establish a safe fold.
           if (
+            !settings?.exactEvidencePage &&
             !filters.some((filter) => filter.depth_limit) &&
             events.length >= 500
           )

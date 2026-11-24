@@ -3,6 +3,7 @@ import type { ComponentType, ReactElement, ReactNode, Ref } from "react";
 import type { Contribution, MatchOrder } from "../../plugins/contributions";
 import type { VoiceRecording } from "../relay/voice-media";
 import type { Attachment, ChannelMessage } from "../relay/contracts";
+import type { ThreadOrder } from "../relay/threads";
 import type { RelaySession } from "../relay/session";
 import type { ComposerSession } from "../messages/composer-session";
 import type { OutgoingMessage } from "../messages/outgoing-message";
@@ -238,6 +239,10 @@ export type ComposerAccessoryProps = Readonly<{
   openThread?: (() => boolean) | undefined;
   /** Return keyboard focus to a stable host control when a focused accessory retires. */
   onFocusedRemoval?: (() => void) | undefined;
+  /** Reader placement only. Supply an ordered list, or withdraw it with null. */
+  setOrder?: ((order: ThreadOrder | null) => boolean) | undefined;
+  /** Whether this reader currently displays this contribution's list. */
+  orderShown?: boolean | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
   /** False after contribution removal or the originating composer retires.

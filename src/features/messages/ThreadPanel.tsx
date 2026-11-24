@@ -54,6 +54,7 @@ import type { RelaySession } from "../relay/session";
 import {
   threadFailure,
   type ThreadRetarget,
+  type ThreadOrder,
   type ThreadSnapshot,
   type ThreadView,
 } from "../relay/threads";
@@ -724,6 +725,13 @@ function ThreadMessages({
   // Strict windows continue toward older replies and read evicted newer
   // pages back; legacy continues toward newer ones, walking eagerly until its
   // window fills, and reads evicted older pages back.
+  const ordered = snapshot.ordered;
+  const order = ordered?.spec.order;
+  const ranked = order === "ranked";
+  const readIds = useMemo(
+    () => ordered && new Set(ordered.spec.ids),
+    [ordered],
+  );
   const strict = snapshot.direction === "older";
   const walked = !snapshot.canLoadMore || snapshot.limited;
   const detached = strict && !!snapshot.canLoadBack;
@@ -1156,8 +1164,16 @@ function ThreadMessages({
       shown: boundary.id === undefined ? boundary.shown : boundary.id,
     });
   const unreadBoundary = boundary.id;
-  const shownBoundary =
-    unreadBoundary === undefined ? boundary.shown : unreadBoundary;
+  const shownBoundary = ordered
+    ? snapshot.replies.find(
+        (row) =>
+          order === "ascending" &&
+          readIds?.has(row.id) &&
+          session.unread.attention(channelId, row.id).unread,
+      )?.id
+    : unreadBoundary === undefined
+      ? boundary.shown
+      : unreadBoundary;
   // The line stays with a reply that moved under its late parent.
   const lineRow = tree.parents.get(shownBoundary ?? "") ?? shownBoundary;
   const placed = useRef<typeof boundary>(undefined);
@@ -1274,6 +1290,7 @@ function ThreadMessages({
     const readThrough =
       since ?? session.unread.threadReadThrough(channelId, messageId);
     if (
+      !ordered &&
       known &&
       snapshot.direction === "older" &&
       (snapshot.canLoadMore || snapshot.limited) &&
@@ -1315,6 +1332,7 @@ function ThreadMessages({
     channelId,
     view,
     threadUnread,
+    ordered,
     walked,
     detached,
   ]);
@@ -1564,12 +1582,13 @@ function ThreadMessages({
   // open at the newest page.
   useEffect(() => {
     if (
+      !ordered &&
       snapshot.direction !== "older" &&
       snapshot.status === "ready" &&
       !walked
     )
       void view.loadMore();
-  }, [view, snapshot, walked]);
+  }, [view, snapshot, walked, ordered]);
   useLayoutEffect(() => {
     const previous = previousReplies.current;
     // Initial traversal has no baseline. Once complete, retain the last
@@ -2030,6 +2049,16 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element) return;
     // Newer pages were evicted: the latest replies are not below.
+    if (ordered) {
+      olderAnchor.current = undefined;
+      follow.current = false;
+      void view.latest().then(() => {
+        if (scroller.current === element)
+          element.scrollTop = order === "descending" ? 0 : element.scrollHeight;
+      });
+      setShowJumpToLatest(false);
+      return;
+    }
     if (detached) void view.latest();
     targetAnchor.current = undefined;
     positioned.current = true;
@@ -2091,12 +2120,14 @@ function ThreadMessages({
       (failure) => !tree.children.get(failure.id)?.length,
       loadedRows,
     );
-    const groups = [
-      ...presentation.groups,
-      ...relayedRuns(chronologicalSiblings, lineRow ?? undefined),
-    ].filter((group) =>
-      group.ids.every((id) => !tree.children.get(id)?.length),
-    );
+    const groups = ordered
+      ? []
+      : [
+          ...presentation.groups,
+          ...relayedRuns(chronologicalSiblings, lineRow ?? undefined),
+        ].filter((group) =>
+          group.ids.every((id) => !tree.children.get(id)?.length),
+        );
     const siblings = chronologicalSiblings;
     const groupsByFirst = new Map(groups.map((group) => [group.ids[0], group]));
     const groupedIds = new Set(groups.flatMap((group) => group.ids));
@@ -2116,6 +2147,7 @@ function ThreadMessages({
           : publicMessageNeighbor(siblings, index, 1);
       const children = tree.children.get(row.id);
       const continuation =
+        !ranked &&
         !!previousReply &&
         previousReply !== snapshot.root &&
         previousParent === parent &&
@@ -2127,7 +2159,7 @@ function ThreadMessages({
         );
       // A collapsed branch breaks bubble grouping, not calendar continuity.
       const currentDay = new Date(row.createdAt * 1000).toDateString();
-      const day = previousDay !== currentDay;
+      const day = !ranked && previousDay !== currentDay;
       previousDay = currentDay;
       previousReply =
         children?.length && !expanded.has(row.id) ? undefined : row;
@@ -2177,7 +2209,8 @@ function ThreadMessages({
               inside ||
               presentation.bubbleAnchors.has(row.id) ||
               (joinsLive && row.id === lastMessage?.id) ||
-              (!!nextRow &&
+              (!ranked &&
+                !!nextRow &&
                 continuesMessageGroup(row, nextRow) &&
                 !children?.length)
             }
@@ -2187,6 +2220,7 @@ function ThreadMessages({
             media={session.media}
             onOpenLink={onOpenLink}
             canOpenLink={canOpenLink}
+            dateWithTime={ranked}
             day={!inside && day}
             layout={continuation ? "continuation" : "thread"}
             compactAvatar={depth > 0}
@@ -2316,7 +2350,7 @@ function ThreadMessages({
               />
             }
             depth={depth}
-            open={expanded.has(row.id)}
+            open={!!ordered || expanded.has(row.id)}
             onExpand={() => {
               follow.current = false;
               targetAnchor.current = undefined;
@@ -2332,7 +2366,7 @@ function ThreadMessages({
               );
             }}
           >
-            {expanded.has(row.id) && (
+            {(ordered || expanded.has(row.id)) && (
               <ol className={styles.threadList}>
                 {renderReplies(row.id, depth + 1)}
               </ol>
@@ -2413,7 +2447,7 @@ function ThreadMessages({
       snapshot.status !== "ready" ||
       // Legacy's eager walk owns continuation until its window fills.
       !(continues
-        ? snapshot.canLoadMore && (strict || walked)
+        ? snapshot.canLoadMore && (ordered || strict || walked)
         : snapshot.canLoadBack) ||
       (older ? element.scrollTop : range - element.scrollTop) >
         Math.max(80, Math.min(range * 0.2, 2400))
@@ -2519,6 +2553,48 @@ function ThreadMessages({
       void view.loadMore();
     } else void view.refresh();
   };
+  const setReaderOrder = (owner: object, spec: ThreadOrder | null) => {
+    const element = scroller.current;
+    if (!element || !view.setOrder) return false;
+    const { top, bottom, height } = element.getBoundingClientRect();
+    const rows = [
+      ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
+    ];
+    const visible = rows.filter((row) => {
+      const bounds = row.getBoundingClientRect();
+      return bounds.bottom > top && bounds.top < bottom;
+    });
+    const middle = top + height / 2;
+    const centered = visible.reduce<HTMLElement | undefined>(
+      (best, row) =>
+        !best ||
+        Math.abs(row.getBoundingClientRect().top - middle) <
+          Math.abs(best.getBoundingClientRect().top - middle)
+          ? row
+          : best,
+      undefined,
+    );
+    const index = centered ? rows.indexOf(centered) : 0;
+    const keep = (row: HTMLElement) =>
+      !spec || spec.ids.includes(row.dataset.messageId ?? "");
+    const row = spec?.place
+      ? rows.find((row) => row.dataset.messageId === spec.place)
+      : (rows.slice(index).find(keep) ??
+        rows.slice(0, index).reverse().find(keep));
+    const id = spec?.place ?? row?.dataset.messageId;
+    if (!view.setOrder(owner, spec, id)) return false;
+    targetAnchor.current = undefined;
+    lineTop.current = undefined;
+    follow.current = false;
+    olderAnchor.current = id
+      ? {
+          id,
+          top: row?.getBoundingClientRect().top ?? middle,
+          ancestors: tree.ancestors(id),
+        }
+      : undefined;
+    return true;
+  };
   const readerRoot =
     resolvedRoot ??
     (navigation?.target.kind === "conversation"
@@ -2540,7 +2616,10 @@ function ThreadMessages({
         // Projected branches and replies with unavailable roots only mark visible rows.
         // For a full thread, use display order to break same-second ties.
         latestMessageId={
-          snapshot.root && !subthreadId
+          snapshot.root &&
+          !subthreadId &&
+          !ordered &&
+          (snapshot.direction || snapshot.status !== "loading")
             ? snapshot.replies.reduce<ChannelMessage | undefined>(
                 (latest, row) =>
                   !latest || compareMessages(row, latest) > 0 ? row : latest,
@@ -2554,6 +2633,7 @@ function ThreadMessages({
           registry={extensions.accessories}
           placement="reader"
           className={styles.readerBar}
+          readerOrder={{ owner: ordered?.owner, set: setReaderOrder }}
           session={session}
           scope={scope}
           channelId={channelId}
@@ -2673,7 +2753,7 @@ function ThreadMessages({
           tabIndex={0}
         >
           <JumpToLatestButton
-            visible={showJumpToLatest}
+            visible={!ranked && showJumpToLatest}
             newMessageCount={newMessageCount}
             onClick={jumpToLatest}
           />
@@ -2921,7 +3001,7 @@ function ThreadMessages({
             restSheet();
             targetAnchor.current = undefined;
             positioned.current = true;
-            follow.current = !selectedParent;
+            follow.current = !ordered && !selectedParent;
             // Never count this composer's own send as a new arrival.
             previousReplies.current.ids.add(id);
             const returnToLatest = detached && !selectedParent;

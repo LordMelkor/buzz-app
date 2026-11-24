@@ -2728,7 +2728,6 @@ it.each([
 it("keeps a reader accessory while archiving replaces the composer", async () => {
   const h = messagesHarness();
   const context = new Context();
-  const service = new ConversationService(context);
   const runtime = new PluginRuntime(context, async () => ({
     inject: ["conversation"],
     apply(ctx) {
@@ -2740,6 +2739,7 @@ it("keeps a reader accessory while archiving replaces the composer", async () =>
       });
     },
   }));
+  const service = new ConversationService(context);
   onTestFinished(async () => {
     await runtime.dispose();
     await context.fiber.dispose();

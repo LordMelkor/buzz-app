@@ -18,6 +18,8 @@ export type ReadOptions = {
   priority?: Priority;
   /** A write preflight must start after its intent, never join an older in-flight read. */
   fresh?: boolean;
+  /** The caller drains full pages of exact thread overlays. */
+  exactEvidencePage?: true;
   /** Replaces the reader's deadline for new work; a joining read keeps the
    * deadline of the read it joins. */
   deadlineMs?: number;

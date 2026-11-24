@@ -3671,3 +3671,59 @@ it("preserves an anchored same-second burst window across refresh", async () => 
   for (const row of burst) expect(refreshedIds.has(row.id)).toBe(true);
   view.dispose();
 });
+
+it("hydrates every reaction when a plugin slice crosses the overlay limit", async () => {
+  const rows = Array.from({ length: 30 }, (_, index) => at(index + 1));
+  const readers = Array.from({ length: 21 }, () => keypair());
+  const reactions = rows.flatMap((row) =>
+    readers.map((reader) =>
+      signed(reader, {
+        kind: 7,
+        created_at: 1000,
+        content: "+",
+        tags: [["e", row.id]],
+      }),
+    ),
+  );
+  const serve = pager(rows, reactions);
+  const h = await setup((filter) => {
+    const response = serve(filter);
+    if (filter.thread_window || !filter["#e"]) return response;
+    return [...response]
+      .filter(
+        (event) =>
+          filter.until === undefined ||
+          event.created_at < filter.until ||
+          (event.created_at === filter.until &&
+            event.id > (filter.before_id ?? "")),
+      )
+      .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+      .slice(0, filter.limit);
+  });
+  await h.view.refresh();
+  const settled = new Promise<void>((resolve) => {
+    const off = h.view.subscribe(() => {
+      if (h.view.snapshot().status === "loading") return;
+      off();
+      resolve();
+    });
+  });
+  const order = rows.map((row) => row.id).reverse();
+  expect(
+    h.view.setOrder(
+      {},
+      {
+        ids: order,
+        complete: true,
+        order: "ranked",
+        place: order[15],
+      },
+    ),
+  ).toBe(true);
+  await settled;
+
+  expect(h.view.snapshot()).toMatchObject({ status: "ready" });
+  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(order);
+  for (const row of h.view.snapshot().replies)
+    expect(row.reactions[0]?.events).toHaveLength(readers.length);
+});

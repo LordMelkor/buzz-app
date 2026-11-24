@@ -137,6 +137,54 @@ function planIndexCheckpoints(
   return [head, ...marks.reverse()];
 }
 
+export type ThreadOrder = Readonly<{
+  ids: readonly string[];
+  complete: boolean;
+  place?: string | undefined;
+  order: "ascending" | "descending" | "ranked";
+}>;
+type OrderedSource = { owner: object; spec: ThreadOrder };
+type OrderedWindow = {
+  source: OrderedSource;
+  first: number;
+  end: number;
+  ranks: Map<string, number>;
+};
+
+function orderRange(
+  source: OrderedSource,
+  current: OrderedWindow | undefined,
+  kind: "refresh" | "more" | "back" | "latest" | "anchor",
+  place?: string,
+) {
+  const { ids, order } = source.spec;
+  if (current?.source === source && kind === "refresh")
+    return { ...current, ranks: new Map(current.ranks) };
+  const index = ids.indexOf(place ?? "");
+  const opening =
+    order === "ascending" ? Math.max(0, ids.length - INITIAL_WINDOW_SIZE) : 0;
+  const half = PAGE_SIZE / 2;
+  let first = index < 0 ? opening : Math.max(0, index - half);
+  let end = Math.min(
+    ids.length,
+    index < 0 ? first + INITIAL_WINDOW_SIZE : index + half,
+  );
+  if (current?.source === source && (kind === "more" || kind === "back")) {
+    first =
+      kind === "more" ? current.first : Math.max(0, current.first - PAGE_SIZE);
+    end =
+      kind === "back"
+        ? current.end
+        : Math.min(ids.length, current.end + PAGE_SIZE);
+  }
+  return {
+    source,
+    first,
+    end,
+    ranks: new Map(ids.slice(first, end).map((id, rank) => [id, rank])),
+  };
+}
+
 export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
@@ -150,12 +198,13 @@ export type ThreadSnapshot = Readonly<{
   canLoadBack?: boolean;
   /** Traversal order: strict windows continue toward older replies, legacy
    * toward newer ones. */
-  direction?: "older" | "forward";
+  direction?: "older" | "forward" | undefined;
   /** The in-flight or failed read, distinct from the traversal direction. */
   readKind?: "older" | "back" | "refresh" | undefined;
   /** Exact navigation target, folded independently of bounded thread traversal. */
   target?: ChannelMessage | undefined;
   targetStatus?: "loading" | "ready" | "unavailable" | "error" | undefined;
+  ordered?: Readonly<OrderedSource> | undefined;
   pinnedTarget?: ChannelMessage | undefined;
   /** Rows include a closed view's resumed rows, until this view's first
    * refresh settles either way. */
@@ -218,6 +267,7 @@ export type ThreadView = {
   loadBack(): Promise<void>;
   /** Strict windows: reopen at the newest page when newer pages were evicted. */
   latest(): Promise<void>;
+  setOrder?(owner: object, spec: ThreadOrder | null, place?: string): boolean;
   /** Keep this reply loaded through eviction until it is cleared with
    * `undefined`: the parent of a reply being written. */
   pin(id: string | undefined): void;
@@ -355,6 +405,10 @@ export function createThreadView({
   let hasMore = false;
   /** A size bound evicted a page: the window is full, whatever its page count. */
   let filled = false;
+  let orderedSource: OrderedSource | undefined;
+  let orderedWindow: OrderedWindow | undefined;
+  const sentInOrder = new Set<string>();
+  let admittingOrder: ReadonlySet<RelayEvent> | undefined;
   let pinned: string | undefined;
   /** Evicted events, so a live deletion of one is kept for when it is read again. */
   const evicted = new Set<string>();
@@ -384,6 +438,8 @@ export function createThreadView({
   /** A row past an evicted page boundary. Each page holds the rows after its
    * start, up to and including the next page's start. */
   const outside = (event: RelayEvent) => {
+    if (orderedWindow)
+      return !orderedWindow.ranks.has(event.id) && !sentInOrder.has(event.id);
     const first = lo > 0 ? (starts[lo] ?? undefined) : undefined;
     const last =
       pages < starts.length - 1 || (mode === "older" && hasMore)
@@ -395,11 +451,18 @@ export function createThreadView({
     );
   };
   const canContinue = () => hasMore || pages < starts.length - 1;
-  const paging = () => ({
-    canLoadMore: canContinue(),
-    canLoadBack: lo > 0,
-    limited: canContinue() && (pages - lo >= MAX_PAGES || filled),
-  });
+  const paging = () =>
+    orderedWindow
+      ? {
+          canLoadMore: orderedWindow.end < orderedWindow.source.spec.ids.length,
+          canLoadBack: orderedWindow.first > 0,
+          limited: false,
+        }
+      : {
+          canLoadMore: canContinue(),
+          canLoadBack: lo > 0,
+          limited: canContinue() && (pages - lo >= MAX_PAGES || filled),
+        };
   function rewind() {
     filled = false;
     reading = undefined;
@@ -612,6 +675,7 @@ export function createThreadView({
     // A parent retained but not shown, as a deleted one is, is not coming.
     const known = new Set(next.replies.map((row) => row.id));
     const seeking =
+      !orderedSource &&
       seek !== null &&
       (next.direction
         ? next.direction === "older" && next.canLoadMore && !next.limited
@@ -664,6 +728,9 @@ export function createThreadView({
       remote.map((event) => [event.id, event as EventData]),
     );
     for (const item of operations) inputs.set(item.event.id, item.event);
+    if (orderedSource)
+      for (const item of operations)
+        if (isThreadContent(item.event)) sentInOrder.add(item.event.id);
     const deliveries = new Map(operations.map((item) => [item.event.id, item]));
     const looked = new Map<string, string | undefined>();
     owners = looked;
@@ -759,6 +826,7 @@ export function createThreadView({
     const exactEvent = exact ? byId.get(messageId) : undefined;
     if (
       exact &&
+      !orderedWindow &&
       (mode !== "older" ||
         rootUnavailable ||
         !!subthreadId ||
@@ -769,7 +837,9 @@ export function createThreadView({
       (row) =>
         row.id !== displayedRoot &&
         (!rootUnavailable || row.id === messageId) &&
-        (!byId.has(row.id) || inWindow.has(row.id)),
+        (orderedWindow
+          ? inWindow.has(row.id) || sentInOrder.has(row.id)
+          : !byId.has(row.id) || inWindow.has(row.id)),
     );
     const cutSecond =
       mode === "older" && lo > 0 ? starts[lo]?.created_at : undefined;
@@ -800,6 +870,14 @@ export function createThreadView({
         ? windowReplies.filter((row) => cutKeep.has(row.id))
         : windowReplies
     ).sort(compareMessages);
+    const source = orderedWindow?.source;
+    if (orderedWindow) {
+      const { ranks } = orderedWindow;
+      const unranked = source?.spec.order === "descending" ? -1 : Infinity;
+      nextReplies.sort(
+        (a, b) => (ranks.get(a.id) ?? unranked) - (ranks.get(b.id) ?? unranked),
+      );
+    }
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
     let nextRoot = !rootUnavailable
@@ -826,6 +904,7 @@ export function createThreadView({
       ...patch,
       root: nextRoot,
       replies,
+      ordered: source,
       pinnedTarget,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
@@ -837,7 +916,9 @@ export function createThreadView({
   }
   function receive(events: readonly RelayEvent[]) {
     if (disposed || !canAccess() || (!rootId && !exact)) return;
-    const fresh = events.filter((event) => !remoteIds.has(event.id));
+    const fresh = events.filter(
+      (event) => !remoteIds.has(event.id) && !admittingOrder?.has(event),
+    );
     if (!fresh.length) return;
     // A reply past an evicted page would show beyond the gap; it returns
     // with its page, unless a read moving the window lands over it first.
@@ -851,7 +932,9 @@ export function createThreadView({
     if (!incoming.length) return;
     setRemote(union(remote, incoming));
     // A read in progress fits the window when it lands.
-    publish(!controller && shrink(away(), true) ? paging() : {});
+    publish(
+      !orderedWindow && !controller && shrink(away(), true) ? paging() : {},
+    );
     advance();
   }
   /** Reads the next older page once no read runs or waits on recovery: one
@@ -868,6 +951,7 @@ export function createThreadView({
       older = false;
       void run("more", false, through);
     } else if (
+      !orderedSource &&
       recover &&
       // A resumed view has no page of its own to read on from yet.
       pages > 0 &&
@@ -927,6 +1011,8 @@ export function createThreadView({
       remote = [];
       staged = [];
       evicted.clear();
+      orderedSource = orderedWindow = undefined;
+      sentInOrder.clear();
       pinned = undefined;
       rootId = undefined;
       rewind();
@@ -945,6 +1031,98 @@ export function createThreadView({
     });
     recover?.();
   }
+  async function readExactOverlays(filter: ReadFilter, signal: AbortSignal) {
+    const result: RelayEvent[] = [];
+    let request = filter;
+    let cursor: ThreadCursor | undefined;
+    for (;;) {
+      const page = await targetReader.read([request], {
+        signal,
+        exactEvidencePage: true,
+      });
+      signal.throwIfAborted();
+      const boundary = cursor;
+      if (boundary && page.some((event) => olderOrder(event, boundary) <= 0))
+        throw new Error("Thread overlay pagination did not advance.");
+      result.push(...page);
+      if (page.length < request.limit) return result;
+      const next = [...page].sort(olderOrder).at(-1);
+      if (!next) return result;
+      cursor = next;
+      request = {
+        ...filter,
+        until: next.created_at,
+        before_id: next.id,
+      };
+    }
+  }
+  async function readExact(
+    ids: string[],
+    signal: AbortSignal,
+    stage: (events: readonly RelayEvent[]) => void,
+    select: (rows: RelayEvent[]) => RelayEvent[] | Promise<RelayEvent[]>,
+    paginate = false,
+  ) {
+    const readOverlays = (filter: ReadFilter) =>
+      paginate
+        ? readExactOverlays(filter, signal)
+        : targetReader.read([filter], { signal });
+    const targets = targetReader.read(
+      [{ ids, "#h": [channelId], limit: ids.length }],
+      { signal },
+    );
+    const overlays = readOverlays({
+      kinds: [5, 7, 9005, 40003, 39005],
+      "#e": ids,
+      limit: 500,
+    });
+    overlays.catch(() => undefined);
+    const response = await targets;
+    signal.throwIfAborted();
+    const rows = await select(
+      visible(response).filter(
+        (event) =>
+          ids.includes(event.id) &&
+          isThreadContent(event) &&
+          inChannel(event, channelId),
+      ),
+    );
+    signal.throwIfAborted();
+    if (!rows.length) return [];
+    stage(rows);
+    const direct = await overlays;
+    signal.throwIfAborted();
+    let evidence = union(rows, related(direct, ids[0]));
+    stage(evidence);
+    const rowIds = new Set(rows.map((row) => row.id));
+    const overlayIds = union(remote, evidence)
+      .filter(
+        (event) =>
+          AUX.has(event.kind) &&
+          event.tags.some(([name, id]) => name === "e" && rowIds.has(id ?? "")),
+      )
+      .map((event) => event.id);
+    for (let index = 0; index < overlayIds.length; index += 500) {
+      const tombstones = await readOverlays({
+        kinds: [5, 9005],
+        "#e": overlayIds.slice(index, index + 500),
+        limit: 500,
+      });
+      signal.throwIfAborted();
+      evidence = union(evidence, related(tombstones, ids[0]));
+    }
+    const stagedIds = new Set(evidence.map((event) => event.id));
+    return union(
+      evidence,
+      remote.filter(
+        (event) =>
+          (event.kind === 5 || event.kind === 9005) &&
+          event.tags.some(
+            ([name, id]) => name === "e" && stagedIds.has(id ?? ""),
+          ),
+      ),
+    );
+  }
   // Exact selection shares the same bounded evidence and live reconciliation
   // as initial navigation, but never uses the selected row as a page cursor.
   async function readTarget(
@@ -958,93 +1136,48 @@ export function createThreadView({
       !disposed &&
       !owned.signal.aborted &&
       (selecting ? selectionController : controller) === owned;
-    let pending: readonly RelayEvent[] = [];
     const stage = (events: readonly RelayEvent[]) => {
-      pending = events;
       if (selecting) selectionStaged = events;
       else staged = events;
     };
-    const target = targetReader.read(
-      [{ ids: [id], "#h": [channelId], limit: 1 }],
-      { signal: owned.signal },
+    let resolvedRoot: string | undefined;
+    let rejected: ThreadRetarget = "unavailable";
+    const evidence = await readExact(
+      [id],
+      owned.signal,
+      stage,
+      async ([event]) => {
+        if (!event || !active()) return [];
+        resolvedRoot = threadReference(event)?.rootId ?? event.id;
+        if (expectedRoot && resolvedRoot !== expectedRoot) {
+          rejected = "different";
+          return [];
+        }
+        stage([event]);
+        if (subthreadId && subthreadId !== resolvedRoot && id !== subthreadId) {
+          const branch = await readSubthread(
+            [event],
+            { channel: channelId, root: resolvedRoot, anchor: subthreadId },
+            [9, 40002, 40008],
+            async (filters) =>
+              visible(
+                await targetReader.read(filters, { signal: owned.signal }),
+              ),
+            new Map(remote.map((row) => [row.id, row])),
+          );
+          if (!active()) return [];
+          if (!branch.events.length) {
+            rejected = "different";
+            stage([]);
+            return [];
+          }
+        }
+        return [event];
+      },
     );
-    // The overlay read overlaps the target read; its rows are staged only
-    // after the target is.
-    const overlaysRead = targetReader.read(
-      [{ kinds: [5, 7, 9005, 40003, 39005], "#e": [id], limit: 500 }],
-      { signal: owned.signal },
-    );
-    overlaysRead.catch(() => undefined);
-    const response = await target;
     if (!active()) return "cancelled";
-    // The reader verifies the wire response; this pure visibility check does
-    // not reconcile the bare candidate into this or another published view.
-    // Only the complete target/overlay fold enters shared admission below.
-    const event = visible(response).find(
-      (event) =>
-        event.id === id &&
-        isThreadContent(event) &&
-        inChannel(event, channelId),
-    );
-    if (!active()) return "cancelled";
-    if (!event) return "unavailable";
-    const resolvedRoot = threadReference(event)?.rootId ?? event.id;
-    if (expectedRoot && resolvedRoot !== expectedRoot) return "different";
-    // Staging makes live overlay deletions resolvable without exposing an
-    // incomplete selected fold. Existing displayed content remains untouched.
-    stage([event]);
-    if (subthreadId && subthreadId !== resolvedRoot && id !== subthreadId) {
-      const branch = await readSubthread(
-        [event],
-        { channel: channelId, root: resolvedRoot, anchor: subthreadId },
-        [9, 40002, 40008],
-        async (filters) =>
-          visible(
-            await targetReader.read(filters, {
-              signal: owned.signal,
-            }),
-          ),
-        new Map(remote.map((row) => [row.id, row])),
-      );
-      if (!active()) return "cancelled";
-      if (!branch.events.length) {
-        stage([]);
-        return "different";
-      }
-    }
-    const overlays = await overlaysRead;
-    if (!active()) return "cancelled";
-    stage(union(pending, related(overlays, id)));
-    const ids = union(remote, pending)
-      .filter(
-        (event) =>
-          AUX.has(event.kind) &&
-          event.tags.some(([name, value]) => name === "e" && value === id),
-      )
-      .map((event) => event.id);
-    if (ids.length) {
-      const tombstones = await targetReader.read(
-        [{ kinds: [5, 9005], "#e": ids, limit: 500 }],
-        { signal: owned.signal },
-      );
-      if (!active()) return "cancelled";
-      stage(union(pending, related(tombstones, id)));
-    }
-    // Live deletions received while reads were held are retained only by this
-    // reader; admit them with the fold so every reader withdraws the overlay.
-    const staging = new Set(pending.map((event) => event.id));
-    const accepted = acceptTarget(
-      union(
-        pending,
-        remote.filter(
-          (event) =>
-            (event.kind === 5 || event.kind === 9005) &&
-            event.tags.some(
-              ([name, value]) => name === "e" && staging.has(value ?? ""),
-            ),
-        ),
-      ),
-    );
+    if (!evidence.length) return rejected;
+    const accepted = acceptTarget(evidence);
     if (!active()) return "cancelled";
     if (!accepted.some((event) => event.id === id)) {
       stage([]);
@@ -1151,7 +1284,11 @@ export function createThreadView({
     const admitted = acceptTarget(union(...anchored.rawPages));
     if (!active()) return "cancelled" as const;
     if (!hasValidRoot(admitted)) return "root-unavailable" as const;
-    if (options.stopMain) stopRun();
+    if (options.stopMain) {
+      stopRun();
+      orderedSource = undefined;
+    }
+    orderedWindow = undefined;
     mode = "older";
     ({ starts, lo, pages, hasMore } = anchored);
     filled = false;
@@ -1317,6 +1454,34 @@ export function createThreadView({
       rawPages,
     };
   }
+  async function readOrderedPage(ids: string[], signal: AbortSignal) {
+    let evidence: readonly RelayEvent[] = [];
+    const requested = new Set<string>();
+    for (let round = 0; ids.length && round < 5; round++) {
+      for (const id of ids) requested.add(id);
+      const batch = await readExact(
+        ids,
+        signal,
+        (pending) => {
+          staged = union(evidence, pending);
+        },
+        (rows) => rows.filter(isReply),
+        true,
+      );
+      signal.throwIfAborted();
+      evidence = union(evidence, batch);
+      ids = [
+        ...new Set(
+          batch.filter(isReply).map((row) => threadReference(row)?.parentId),
+        ),
+      ].filter(
+        (id): id is string =>
+          !!id && id !== rootId && !requested.has(id) && !remoteIds.has(id),
+      );
+    }
+    return evidence;
+  }
+
   async function retarget(
     id: string,
     signal: AbortSignal,
@@ -1337,14 +1502,23 @@ export function createThreadView({
         return "cancelled";
       if (result !== "selected") return result;
       const targetEvent = remote.find((event) => event.id === id);
-      if (
+      if (orderedSource?.spec.ids.includes(id)) {
+        await run("anchor", false, undefined, false, id);
+        if (disposed || owned.signal.aborted || selectionController !== owned)
+          return "cancelled";
+      }
+      const hides =
+        !!orderedSource &&
+        id !== rootId &&
+        !orderedSource.spec.ids.includes(id);
+      const needsAnchor =
         mode !== "legacy" &&
         !subthreadId &&
         id !== rootId &&
-        targetEvent &&
+        !!targetEvent &&
         STRICT_WINDOW_KINDS.includes(targetEvent.kind) &&
-        needsAnchorFor(targetEvent)
-      ) {
+        (hides || (!orderedSource && needsAnchorFor(targetEvent)));
+      if (needsAnchor) {
         const retargetActive = () =>
           !disposed && !owned.signal.aborted && selectionController === owned;
         const anchored = await readAnchoredWindow(
@@ -1364,6 +1538,7 @@ export function createThreadView({
           if (outcome === "cancelled") return "cancelled";
           if (outcome === "root-unavailable") {
             stopRun();
+            orderedSource = orderedWindow = undefined;
             failRootUnavailable(undefined, {
               status: "error",
               error: "The original thread message is unavailable.",
@@ -1373,6 +1548,7 @@ export function createThreadView({
           return snapshot.targetStatus === "ready" ? "selected" : "unavailable";
         }
       }
+      if (hides) orderedSource = orderedWindow = undefined;
       selectionRevision++;
       messageId = id;
       exact = true;
@@ -1423,16 +1599,18 @@ export function createThreadView({
    * `back` reads the evicted page before the window again; `latest` reads
    * the first page, replacing a window that had moved off it. */
   async function run(
-    kind: "refresh" | "more" | "back" | "latest",
+    kind: "refresh" | "more" | "back" | "latest" | "anchor",
     established = false,
     through?: () => number,
     /** For a missing parent, not a person: see `advance`. */
     sought = false,
+    anchorTarget?: string,
   ) {
     if (disposed) return;
     const replace = kind === "refresh";
     // A read someone asked for takes the place of one for a missing parent.
-    if (controller && controller === seek) controller.abort();
+    if (kind === "anchor") stopRun();
+    else if (controller && controller === seek) controller.abort();
     else if (controller) {
       if (established) again = "established";
       else if (replace) again ||= "refresh";
@@ -1451,7 +1629,8 @@ export function createThreadView({
     }
     if (
       (kind === "more" && !snapshot.canLoadMore) ||
-      (kind !== "refresh" && kind !== "more" && !lo) ||
+      (kind === "back" && !snapshot.canLoadBack) ||
+      (kind === "latest" && !orderedSource && !lo) ||
       (sought && snapshot.limited)
     )
       return;
@@ -1476,7 +1655,13 @@ export function createThreadView({
     const active = () =>
       !disposed && !owned.signal.aborted && controller === owned;
     // Pages [first, first + count) are read from their recorded starts.
-    const first = { refresh: lo, more: pages, back: lo - 1, latest: 0 }[kind];
+    const first = {
+      refresh: lo,
+      more: pages,
+      back: lo - 1,
+      latest: 0,
+      anchor: 0,
+    }[kind];
     const count = replace ? Math.max(1, pages - lo) : 1;
     // A page read again ends where the window begins, unless a reply was
     // since backdated into it.
@@ -1652,25 +1837,32 @@ export function createThreadView({
           ? (starts[1] ?? undefined)
           : undefined;
       const batchIndex =
-        mode === "legacy"
+        mode === "legacy" || orderedSource
           ? undefined
           : backFromIndex && boundary
             ? indexFilter(INDEX_STEP_LIMIT, boundary)
             : prefetchCursor
               ? indexFilter(INDEX_STEP_LIMIT, prefetchCursor)
               : undefined;
-      if (mode !== "legacy") {
+      if (mode !== "legacy" || orderedSource) {
         // Strict requests cannot batch an ID lookup with a window. Admit the
         // verified root first so channel-less root aux has visibility evidence:
         // the first window's rows are read only after it.
         // Revalidate once per run, not once per page of a retained-range repair.
-        const rootRead = (batchIndex ? targetReader : pageReader()).read(
-          batchIndex ? [rootFilter, batchIndex] : [rootFilter],
-          { signal: owned.signal, ...yielding },
-        );
+        const rootRead = (
+          batchIndex || orderedSource ? targetReader : pageReader()
+        ).read(batchIndex ? [rootFilter, batchIndex] : [rootFilter], {
+          signal: owned.signal,
+          ...yielding,
+        });
         // An admitting reader would drop root aux from a window answered
         // before the root; only an unadmitting one overlaps the window.
-        if ((unadmitted || speculativeBack) && !backFromIndex) {
+        if (
+          !orderedSource &&
+          kind !== "anchor" &&
+          (unadmitted || speculativeBack) &&
+          !backFromIndex
+        ) {
           firstWindow = windowRead(owned.signal);
           firstWindow.catch(() => undefined);
         }
@@ -1682,13 +1874,95 @@ export function createThreadView({
         const rawRoot = batchIndex
           ? rootBatch.filter((event) => event.id === rootId)
           : rootBatch;
-        root = speculativeBack ? visible(rawRoot) : admit(rawRoot);
+        root =
+          orderedSource || speculativeBack ? visible(rawRoot) : admit(rawRoot);
         if (!active()) return;
         if (!hasValidRoot(root)) {
           failRootUnavailable(deferredExactTarget?.revision);
           throw new Error("The original thread message is unavailable.");
         }
-        if (!speculativeBack) setRemote(union(remote, related(root)));
+        if (!orderedSource && !speculativeBack)
+          setRemote(union(remote, related(root)));
+      }
+      if (orderedSource) {
+        const source = orderedSource;
+        const range = orderRange(
+          source,
+          orderedWindow,
+          kind,
+          anchorTarget ?? source.spec.place,
+        );
+        const ids = [...range.ranks.keys()].filter(
+          (id) => replace || !orderedWindow?.ranks.has(id),
+        );
+        let evidence = root;
+        for (let start = 0; start < ids.length; start += PAGE_SIZE) {
+          evidence = union(
+            evidence,
+            await readOrderedPage(
+              ids.slice(start, start + PAGE_SIZE),
+              owned.signal,
+            ),
+          );
+          if (!active()) return;
+        }
+        admittingOrder = new Set(evidence);
+        let accepted: readonly RelayEvent[];
+        try {
+          accepted = acceptTarget(evidence);
+        } finally {
+          admittingOrder = undefined;
+        }
+        if (!active() || orderedSource !== source) return;
+        orderedWindow = range;
+        shown = undefined;
+        rootUnavailable = false;
+        setRemote(
+          union(
+            remote,
+            related(accepted),
+            arrivals.filter((event) => !outside(event)),
+          ),
+        );
+        while (
+          range.end - range.first > MAX_PAGES * PAGE_SIZE ||
+          (over() && range.end - range.first > PAGE_SIZE)
+        ) {
+          if (kind === "back")
+            range.ranks.delete(source.spec.ids[--range.end] ?? "");
+          else range.ranks.delete(source.spec.ids[range.first++] ?? "");
+          evict();
+        }
+        evict();
+        if (replace) readAt = startedAt;
+        publish({
+          status: "ready",
+          error: undefined,
+          readKind: undefined,
+          direction: "forward",
+          ...paging(),
+        });
+        return;
+      }
+      if (kind === "anchor" && anchorTarget && mode !== "legacy") {
+        let target = findReply(anchorTarget);
+        if (
+          !target &&
+          (await readTarget(anchorTarget, owned, rootId)) === "selected"
+        )
+          target = findReply(anchorTarget);
+        if (!active()) return;
+        if (target) {
+          const anchored = await readAnchoredWindow(target, runCtx, root, mode);
+          if (!active() || anchored.kind === "cancelled") return;
+          if (anchored.kind === "anchored") {
+            finishAnchor(anchored, { replace, startedAt });
+            return;
+          }
+          mode = "legacy";
+          nextCursor = undefined;
+          nextPages = 0;
+        }
       }
       let backPrefix: IndexSlot[] = [];
       if (backFromIndex && boundary && mode !== "legacy") {
@@ -1711,6 +1985,7 @@ export function createThreadView({
       // A strict refresh at the window's newest end re-reads from it. Live
       // replay covers minutes, not a long disconnect, so keep paging until a
       // reply kept across the drop is reached.
+      orderedWindow = undefined;
       const kept = replace ? (held ?? unverified()) : new Set<string>();
       let reached = !kept.size;
       let more = false;
@@ -2078,6 +2353,7 @@ export function createThreadView({
      * rows are still resumed, or a retarget selected a reply, which can sit
      * outside the root's window. A retarget only to the root keeps its rows. */
     resume(): ThreadResume | "keep" | undefined {
+      if (orderedSource || orderedWindow) return "keep";
       if (controller || shown || selectedReply || failed) return "keep";
       if (lo > 0) return undefined;
       const { status, root, replies, direction, canLoadMore, limited } =
@@ -2176,7 +2452,38 @@ export function createThreadView({
       },
       loadMore: more,
       loadBack: () => page("back"),
-      latest: () => (mode === "older" ? page("latest") : Promise.resolve()),
+      latest: () =>
+        orderedSource || mode === "older" ? page("latest") : Promise.resolve(),
+      setOrder(owner: object, spec: ThreadOrder | null, place?: string) {
+        const ownerInView = (orderedSource ?? orderedWindow?.source)?.owner;
+        if (
+          disposed ||
+          !snapshot.root ||
+          (ownerInView && ownerInView !== owner)
+        )
+          return false;
+        if (!spec && !ownerInView) return false;
+        orderedSource = spec
+          ? {
+              owner,
+              spec: {
+                ...spec,
+                ids: [...new Set(spec.ids)].filter(
+                  (id) => id !== rootId && /^[0-9a-f]{64}$/.test(id),
+                ),
+              },
+            }
+          : undefined;
+        sentInOrder.clear();
+        stopRun();
+        if (!spec && orderedWindow) {
+          orderedWindow = undefined;
+          rewind();
+          publish({ status: "loading", direction: undefined, ...paging() });
+        }
+        void run("anchor", false, undefined, false, place);
+        return true;
+      },
       pin(id: string | undefined) {
         if (pinned === id) return;
         pinned = id;
