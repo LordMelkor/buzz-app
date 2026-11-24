@@ -17,10 +17,12 @@ import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 export function ComposerAccessories({
   registry,
   placement,
+  className,
   ...props
 }: ComposerAccessoryProps & {
   registry: ContributionReader<ComposerAccessory>;
   placement?: ComposerAccessory["placement"];
+  className?: string | undefined;
 }) {
   const entries = useSyncExternalStore(
     registry.subscribe,
@@ -42,7 +44,8 @@ export function ComposerAccessories({
   const decorator = props.renderMessageSummary
     ? ordered.find((entry) => entry.decoratesMessageSummary)
     : undefined;
-  return (
+  if (placement === "reader" && !ordered.length) return null;
+  const accessories = (
     <>
       {!decorator && props.renderMessageSummary?.()}
       {ordered.map((entry) => (
@@ -66,6 +69,11 @@ export function ComposerAccessories({
         </ContributionBoundary>
       ))}
     </>
+  );
+  return className ? (
+    <div className={className}>{accessories}</div>
+  ) : (
+    accessories
   );
 }
 const OwnedAccessory = memo(function OwnedAccessory({

@@ -1131,6 +1131,16 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   pointer-events: none;
 }
 
+.readerBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+}
+.readerBar:empty {
+  display: none;
+}
 .threadHistoryFrame {
   position: relative;
   display: flex;

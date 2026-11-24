@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { Context } from "@deepseek-ai/cordis";
 import {
   act,
   cleanup,
@@ -38,6 +39,8 @@ import type {
   ChannelSummary,
 } from "../relay/contracts";
 import { formatPublicKey } from "../../shared/identity/public-key";
+import { ConversationService } from "../conversation/service";
+import { PluginRuntime } from "../../plugins/runtime";
 
 // Real React owns effects, refs and subscriptions. Only independent child UI is
 // reduced here; MessageRow/MessageComposer retain their own mounted suites.
@@ -2722,8 +2725,26 @@ it.each([
   },
 );
 
-it("replaces an archived member thread composer and restores it on unarchive", () => {
+it("keeps a reader accessory while archiving replaces the composer", async () => {
   const h = messagesHarness();
+  const context = new Context();
+  const service = new ConversationService(context);
+  const runtime = new PluginRuntime(context, async () => ({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerAccessory({
+        id: "reader-control",
+        title: "Reader control",
+        placement: "reader",
+        component: () => <button type="button">Reader control</button>,
+      });
+    },
+  }));
+  onTestFinished(async () => {
+    await runtime.dispose();
+    await context.fiber.dispose();
+  });
+  Object.assign(h.props, { extensions: service });
   const channel: ChannelSummary = {
     id: "channel",
     name: "General",
@@ -2744,6 +2765,21 @@ it("replaces an archived member thread composer and restores it on unarchive", (
   });
   h.render();
   expect(screen.getByRole("region", { name: "Composer" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reader control" })).toBeNull();
+  await act(async () => {
+    runtime.reconcile([
+      {
+        manifest: { id: "test.reader", name: "Reader fixture", apiVersion: 1 },
+        enabled: true,
+        source: "external",
+        revision: "one",
+        previous: null,
+        reloadable: true,
+        error: null,
+      },
+    ]);
+  });
+  const control = await screen.findByRole("button", { name: "Reader control" });
   act(() => {
     list = { ...list, channels: [{ ...channel, archived: true }] };
     for (const listener of listeners) listener();
@@ -2753,12 +2789,17 @@ it("replaces an archived member thread composer and restores it on unarchive", (
   ).toHaveTextContent("This channel is archived");
   expect(screen.queryByRole("region", { name: "Composer" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Join" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Reader control" })).toBe(control);
   act(() => {
     list = { ...list, channels: [channel] };
     for (const listener of listeners) listener();
   });
   expect(screen.getByRole("region", { name: "Composer" })).toBeInTheDocument();
   expect(screen.queryByRole("region", { name: "Archived channel" })).toBeNull();
+  await act(async () => {
+    runtime.reconcile([]);
+  });
+  await waitFor(() => expect(control).not.toBeInTheDocument());
 });
 
 it("keeps guest threads readable without a reply composer or Join action across default changes", () => {

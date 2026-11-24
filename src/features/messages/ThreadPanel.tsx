@@ -43,6 +43,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { XIcon } from "../../shared/design-system/icons/index";
+import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import type {
   ConversationExtensions,
   ConversationWorkspaceProps,
@@ -2518,6 +2519,11 @@ function ThreadMessages({
       void view.loadMore();
     } else void view.refresh();
   };
+  const readerRoot =
+    resolvedRoot ??
+    (navigation?.target.kind === "conversation"
+      ? navigation.target.threadRootId
+      : undefined);
   return (
     <MessageEditScope>
       <Reading
@@ -2543,6 +2549,21 @@ function ThreadMessages({
             : undefined
         }
       />
+      {extensions?.accessories && (
+        <ComposerAccessories
+          registry={extensions.accessories}
+          placement="reader"
+          className={styles.readerBar}
+          session={session}
+          scope={scope}
+          channelId={channelId}
+          threadRootId={readerRoot}
+          canOpen={(url) => canOpenLink?.(url) ?? false}
+          open={(url) =>
+            onOpenLink(url, readerRoot ? { rootId: readerRoot } : undefined)
+          }
+        />
+      )}
       {/* The reader's scrollport, with its edge material for a sheet. */}
       <div
         className={styles.threadHistoryFrame}
