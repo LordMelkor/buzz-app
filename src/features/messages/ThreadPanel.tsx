@@ -2647,8 +2647,9 @@ function ThreadMessages({
     olderAnchor.current = id
       ? {
           id,
-          top: row?.getBoundingClientRect().top ?? middle,
+          top: row ? contentTop(row) : middle,
           ancestors: tree.ancestors(id),
+          following: false,
         }
       : undefined;
     return revision;

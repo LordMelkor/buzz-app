@@ -3831,6 +3831,34 @@ it("clears an empty ordered list into the newest native page", async () => {
   view.dispose();
 });
 
+it("restores the native thread around the reply held when an order clears", async () => {
+  const rows = Array.from({ length: 60 }, (_, index) => at(index + 1));
+  const held = at(24);
+  const { view } = await setup(pager(rows));
+  await view.refresh();
+  const owner = {};
+  const installed = nextThreadRead(view);
+  view.setOrder(owner, {
+    ids: [held.id],
+    complete: true,
+    order: "ascending",
+  });
+  await installed;
+  expect(view.snapshot().replies.map((row) => row.id)).toEqual([held.id]);
+
+  const cleared = nextThreadRead(view);
+  view.setOrder(owner, null, held.id);
+  await cleared;
+  expect(view.snapshot().status).toBe("ready");
+  expect(view.snapshot().ordered).toBeUndefined();
+  const ids = view.snapshot().replies.map((row) => row.id);
+  const index = ids.indexOf(held.id);
+  expect(ids.slice(index - 1, index + 2)).toEqual(
+    rows.slice(22, 25).map((row) => row.id),
+  );
+  view.dispose();
+});
+
 it("jumps to the newest matching slice even after an ordered list was placed at an older reply", async () => {
   const rows = Array.from({ length: 70 }, (_, index) => at(index + 1));
   const h = await setup(pager(rows));
