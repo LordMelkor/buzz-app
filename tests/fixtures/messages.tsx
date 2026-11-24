@@ -35,10 +35,12 @@ import {
 } from "../../src/features/relay/testing";
 import type { ReadFilter, RelayEvent } from "../../src/features/relay/events";
 import type { Attachment } from "../../src/features/relay/contracts";
+import { readerOrderFixture } from "./reader-order";
 import "../../src/shared/styles/globals.css";
 
 const searchParams = new URLSearchParams(location.search);
 const strictWindows = searchParams.has("threadWindow");
+const readerOrder = searchParams.has("readerOrder");
 const nestedWindow = searchParams.has("nestedWindow");
 const customReplyCount = searchParams.get("replyCount")
   ? Number(searchParams.get("replyCount"))
@@ -66,7 +68,9 @@ const channelTwo = strictWindows
   : "two";
 const context = new Context();
 const plugins = createPluginManager(context, {
-  bundled: [],
+  bundled: readerOrder
+    ? [{ ...readerOrderFixture, enabledByDefault: true }]
+    : [],
   builtIn: conversationFeatures,
 });
 const extensions = new ConversationService(context);
@@ -127,7 +131,9 @@ const roots = [
             ],
           ]
         : []),
-      ...media.map((item) => ["imeta", `url ${item.url}`, "m image/png"]),
+      ...(readerOrder
+        ? []
+        : media.map((item) => ["imeta", `url ${item.url}`, "m image/png"])),
     ],
   }),
   message(viewer, channelOne, "Second root", 2),
@@ -140,9 +146,13 @@ function channelOf(event: RelayEvent) {
 }
 const replies = customReplyCount
   ? Array.from({ length: customReplyCount }, (_, i) =>
-      message(viewer, channelOne, `Thread reply ${i + 1}`, 10 + i + 1, [
-        ["e", roots[0].id, "", "reply"],
-      ]),
+      message(
+        readerOrder && i % 3 === 0 ? agent : viewer,
+        channelOne,
+        `Thread reply ${i + 1}`,
+        10 + i + 1,
+        [["e", roots[0].id, "", "reply"]],
+      ),
     )
   : roots.flatMap((root) =>
       Array.from(
@@ -252,6 +262,11 @@ const agentReply = signed(agent, {
     ["e", roots[0].id, "", "reply"],
   ],
 });
+if (readerOrder)
+  window.fixtureReaderOrder = {
+    rootId: roots[0].id,
+    ids: replies.map(({ id }) => id),
+  };
 const events = customReplyCount
   ? [...roots, ...replies]
   : [...roots, ...replies, exactReaction, agentReply];
