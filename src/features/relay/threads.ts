@@ -2376,6 +2376,7 @@ export function createThreadView({
         // A relay's rejection is not one: the same read fails the same way.
         if (
           recover &&
+          !selection &&
           canRefresh() &&
           (error instanceof ReadError && error.status !== undefined
             ? transientStatus(error.status)

@@ -4068,6 +4068,57 @@ it("does not revive a withdrawn order after a held link lookup", async () => {
   expect(h.view.snapshot().replies.map((row) => row.id)).toContain(at(120).id);
 });
 
+it("settles a failed linked anchor with its selection instead of queuing it", async () => {
+  const rows = Array.from({ length: 65 }, (_, index) => at(index + 1));
+  const linked = at(2);
+  const resident = at(60);
+  let down = false;
+  const requested = readGate();
+  const h = await setup(pager(rows), (filters) => {
+    if (
+      down &&
+      filters.some(
+        (filter) =>
+          filter.ids && filter.ids.length > 1 && filter.ids.includes(linked.id),
+      )
+    ) {
+      requested.resolve();
+      return Response.json({}, { status: 502 });
+    }
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  const installed = nextThreadRead(view);
+  view.setOrder(
+    {},
+    { ids: rows.map((row) => row.id), complete: true, order: "ascending" },
+  );
+  await installed;
+  vi.useFakeTimers();
+  try {
+    down = true;
+    const selection = view.retarget(linked.id, new AbortController().signal);
+    await requested.promise;
+    for (let retry = 0; retry < 3; retry++)
+      await vi.advanceTimersToNextTimerAsync();
+    const outcome = await selection;
+    down = false;
+    expect(await view.retarget(resident.id, new AbortController().signal)).toBe(
+      "selected",
+    );
+    await vi.advanceTimersToNextTimerAsync();
+    expect(outcome).toBe("error");
+    expect(view.snapshot().recovering).toBeUndefined();
+    expect(
+      view.snapshot().replies.find((row) => row.id === resident.id)?.id,
+    ).toBe(resident.id);
+  } finally {
+    view.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("does not deliver a rejected ordered ID's overlays to another session observer", async () => {
   const otherRoot = at(1);
   const foreign = message(author, channel, "other thread reply", 103, [
