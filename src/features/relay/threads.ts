@@ -1563,6 +1563,8 @@ export function createThreadView({
     const cancel = () => owned.abort();
     signal.addEventListener("abort", cancel, { once: true });
     selectionController = owned;
+    const retargetActive = () =>
+      !disposed && !owned.signal.aborted && selectionController === owned;
     try {
       const resident =
         orderedWindow?.source === orderedSource &&
@@ -1571,16 +1573,14 @@ export function createThreadView({
       const result = resident
         ? "selected"
         : await readTarget(id, owned, rootId, true);
-      if (disposed || owned.signal.aborted || selectionController !== owned)
-        return "cancelled";
+      if (!retargetActive()) return "cancelled";
       if (result !== "selected") return result;
       const targetEvent = remote.find((event) => event.id === id);
       const source = orderedSource;
       if (source?.spec.ids.includes(id)) {
         if (!resident) {
           await run("anchor", false, undefined, false, id, owned);
-          if (disposed || owned.signal.aborted || selectionController !== owned)
-            return "cancelled";
+          if (!retargetActive()) return "cancelled";
           if (snapshot.status === "error") return "error";
           if (!snapshot.replies.some((reply) => reply.id === id))
             return "unavailable";
@@ -1597,8 +1597,6 @@ export function createThreadView({
         STRICT_WINDOW_KINDS.includes(targetEvent.kind) &&
         (hides || (!orderedSource && needsAnchorFor(targetEvent)));
       if (needsAnchor) {
-        const retargetActive = () =>
-          !disposed && !owned.signal.aborted && selectionController === owned;
         const anchored = await readAnchoredWindow(
           targetEvent,
           { owned, active: retargetActive, yielding: {} },
@@ -1625,17 +1623,25 @@ export function createThreadView({
           return snapshot.targetStatus === "ready" ? "selected" : "unavailable";
         }
       }
-      if (hides) orderedSource = orderedWindow = undefined;
-      selectionRevision++;
-      messageId = id;
-      exact = true;
-      if (id !== rootId) selectedReply = true;
-      targetStatus = "ready";
-      publish(
-        controller
-          ? {}
-          : { status: "ready", error: undefined, readKind: undefined },
-      );
+      const select = () => {
+        selectionRevision++;
+        messageId = id;
+        exact = true;
+        if (id !== rootId) selectedReply = true;
+        targetStatus = "ready";
+      };
+      if (hides) {
+        await run("anchor", false, undefined, false, undefined, owned, select);
+        if (!retargetActive()) return "cancelled";
+        if (snapshot.status === "error") return "error";
+      } else {
+        select();
+        publish(
+          controller
+            ? {}
+            : { status: "ready", error: undefined, readKind: undefined },
+        );
+      }
       return snapshot.targetStatus === "ready" ? "selected" : "unavailable";
     } catch {
       return disposed || owned.signal.aborted || selectionController !== owned
@@ -1683,6 +1689,7 @@ export function createThreadView({
     sought = false,
     anchorTarget?: string,
     selection?: AbortController,
+    restoreNative?: () => void,
   ) {
     if (disposed) return;
     const replace = kind === "refresh";
@@ -1964,13 +1971,14 @@ export function createThreadView({
           orderedSource || speculativeBack ? visible(rawRoot) : admit(rawRoot);
         if (!active()) return;
         if (!hasValidRoot(root)) {
-          failRootUnavailable(deferredExactTarget?.revision);
+          if (!restoreNative)
+            failRootUnavailable(deferredExactTarget?.revision);
           throw new Error("The original thread message is unavailable.");
         }
         if (!orderedSource && !speculativeBack)
           setRemote(union(remote, related(root)));
       }
-      if (orderedSource) {
+      if (orderedSource && !restoreNative) {
         const source = orderedSource;
         const range = orderRange(
           source,
@@ -2207,7 +2215,8 @@ export function createThreadView({
         const events = speculative ? visible(response) : admit(response);
         if (!active()) return;
         if (!hasValidRoot(events)) {
-          failRootUnavailable(deferredExactTarget?.revision);
+          if (!restoreNative)
+            failRootUnavailable(deferredExactTarget?.revision);
           throw new Error("The original thread message is unavailable.");
         }
         // Count traversal rows before presentation filtering. The bridge may return
@@ -2290,6 +2299,10 @@ export function createThreadView({
         }
         fetched = related(admitted);
       }
+      if (restoreNative) {
+        orderedSource = undefined;
+        restoreNative();
+      }
       if (orderedWindow) {
         orderedWindow = undefined;
         sentInOrder.clear();
@@ -2337,7 +2350,7 @@ export function createThreadView({
             spliceHead(prefetched.checkpoints);
         }
       } else {
-        if (kind === "latest") {
+        if (kind === "latest" || restoreNative) {
           starts.length = nextPages + 1;
           starts[0] = undefined;
           lo = 0;

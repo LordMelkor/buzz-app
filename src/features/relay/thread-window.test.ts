@@ -3948,6 +3948,53 @@ it("restores the native thread around the reply held when an order clears", asyn
   view.dispose();
 });
 
+it.each([false, true])(
+  "restores native paging for a link outside a complete order (legacy relay: %s)",
+  async (legacy) => {
+    const diff = signed(author, {
+      kind: 40008,
+      created_at: 5,
+      content: "@@ -1 +1 @@\n-a\n+b",
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+      ],
+    });
+    const rows = Array.from({ length: 85 }, (_, index) => at(index + 1));
+    const serve = pager([diff, ...rows]);
+    const h = await setup((filter) =>
+      legacy && filter.thread_window
+        ? serve({ ...filter, thread_window: false })
+        : serve(filter),
+    );
+    await h.view.refresh();
+    const installed = nextThreadRead(h.view);
+    h.view.setOrder(
+      {},
+      {
+        ids: rows.slice(-3).map((row) => row.id),
+        complete: true,
+        order: "ascending",
+      },
+    );
+    await installed;
+    expect(h.view.snapshot().canLoadMore).toBe(false);
+
+    expect(await h.view.retarget(diff.id, new AbortController().signal)).toBe(
+      "selected",
+    );
+    expect(h.view.snapshot().target?.id).toBe(diff.id);
+    expect(h.view.snapshot().ordered).toBeUndefined();
+    expect(h.view.snapshot().canLoadMore).toBe(true);
+    const seen = ids(h);
+    for (let page = 0; page < 4 && h.view.snapshot().canLoadMore; page++) {
+      await h.view.loadMore();
+      for (const id of ids(h)) seen.add(id);
+    }
+    expect(seen).toEqual(new Set([diff, ...rows].map((row) => row.id)));
+  },
+);
+
 it("jumps to the newest matching slice even after an ordered list was placed at an older reply", async () => {
   const rows = Array.from({ length: 70 }, (_, index) => at(index + 1));
   const h = await setup(pager(rows));
