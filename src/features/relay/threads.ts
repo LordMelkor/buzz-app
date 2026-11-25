@@ -1565,6 +1565,7 @@ export function createThreadView({
     selectionController = owned;
     try {
       const resident =
+        orderedWindow?.source === orderedSource &&
         orderedWindow?.ranks.has(id) &&
         snapshot.replies.some((reply) => reply.id === id);
       const result = resident
@@ -1574,9 +1575,8 @@ export function createThreadView({
         return "cancelled";
       if (result !== "selected") return result;
       const targetEvent = remote.find((event) => event.id === id);
-      const source = orderedWindow?.source ?? orderedSource;
+      const source = orderedSource;
       if (source?.spec.ids.includes(id)) {
-        orderedSource = source;
         if (!resident) {
           await run("anchor", false, undefined, false, id, owned);
           if (disposed || owned.signal.aborted || selectionController !== owned)
@@ -2568,6 +2568,7 @@ export function createThreadView({
         )
           return false;
         if (!spec && !ownerInView) return false;
+        selectionController?.abort();
         const revision = ++orderRevision;
         orderedSource = spec
           ? {

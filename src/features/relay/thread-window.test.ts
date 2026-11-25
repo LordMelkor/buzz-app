@@ -4018,6 +4018,56 @@ it("leaves the committed ordered page unchanged when an unloaded in-list retarge
   expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(before);
 });
 
+it("does not revive a withdrawn order after a held link lookup", async () => {
+  const rows = Array.from({ length: 120 }, (_, index) => at(index + 1));
+  const included = rows.filter((_, index) => index % 2 === 0);
+  const target = included[0];
+  assert.exists(target);
+  const serve = pager(rows);
+  const lookupStarted = readGate();
+  const restoreStarted = readGate();
+  const releaseLookup = readGate();
+  const releaseRestore = readGate();
+  let hold = false;
+  const h = await setup(async (filter) => {
+    if (hold && filter.ids?.length === 1 && filter.ids[0] === target.id) {
+      lookupStarted.resolve();
+      await releaseLookup.promise;
+    }
+    if (hold && filter.thread_window) {
+      restoreStarted.resolve();
+      await releaseRestore.promise;
+    }
+    return serve(filter);
+  });
+  await h.view.refresh();
+  const owner = {};
+  const installed = nextThreadRead(h.view);
+  h.view.setOrder(owner, {
+    ids: included.map((row) => row.id),
+    complete: true,
+    order: "ascending",
+  });
+  await installed;
+  expect(h.view.snapshot().replies.some((row) => row.id === target.id)).toBe(
+    false,
+  );
+  hold = true;
+  const selection = h.view.retarget(target.id, new AbortController().signal);
+  await lookupStarted.promise;
+
+  const cleared = nextThreadRead(h.view);
+  h.view.setOrder(owner, null);
+  await restoreStarted.promise;
+  releaseLookup.resolve();
+  const outcome = await selection;
+  releaseRestore.resolve();
+  await cleared;
+  expect(outcome).toBe("cancelled");
+  expect(h.view.snapshot().ordered).toBeUndefined();
+  expect(h.view.snapshot().replies.map((row) => row.id)).toContain(at(120).id);
+});
+
 it("does not deliver a rejected ordered ID's overlays to another session observer", async () => {
   const otherRoot = at(1);
   const foreign = message(author, channel, "other thread reply", 103, [
