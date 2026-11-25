@@ -25,8 +25,9 @@ const AUX = new Set([5, 7, 9005, 40003, 39005, 39006]);
 const PAGE_SIZE = 50;
 const INITIAL_WINDOW_SIZE = 10;
 const INDEX_ANCHOR_AHEAD = 25;
-const INDEX_STEP_LIMIT = 500;
-const WINDOW_BURST_LIMIT = 200;
+const INDEX_ANCHOR_LIMIT = INDEX_ANCHOR_AHEAD + PAGE_SIZE + 2;
+const INDEX_STEP_LIMIT = 105;
+const WINDOW_BURST_LIMIT = 105;
 const MAX_INDEX_STEPS = 10;
 /** Resident pages. Reading past them evicts pages from the window's far end. */
 const MAX_PAGES = 50;
@@ -42,24 +43,25 @@ const compare = (a: ThreadCursor, b: ThreadCursor) =>
   a.created_at - b.created_at || a.id.localeCompare(b.id);
 const olderOrder = (a: ThreadCursor, b: ThreadCursor) =>
   b.created_at - a.created_at || a.id.localeCompare(b.id);
-type IndexStep =
-  | {
-      outcome: "reached";
-      upper: ThreadCursor;
-      collected: readonly ThreadCursor[];
-      span: number;
-      exhausted: boolean;
-    }
-  | {
-      outcome: "exhausted" | "capped";
-      collected: readonly ThreadCursor[];
-      span: number;
-    }
-  | {
-      outcome: "more";
-      next: ThreadCursor;
-      collected: readonly ThreadCursor[];
-    };
+type IndexSlot = ThreadCursor | null | undefined;
+function endOfSecond(rows: readonly ThreadCursor[], index: number) {
+  const second = rows[index]?.created_at;
+  let end = index;
+  while (
+    second !== undefined &&
+    end + 1 < rows.length &&
+    rows[end + 1]?.created_at === second
+  )
+    end++;
+  return end;
+}
+function tailCut(collected: readonly ThreadCursor[], afterIdx: number) {
+  if (collected.length - 1 - afterIdx < INITIAL_WINDOW_SIZE) return undefined;
+  const cut = endOfSecond(collected, collected.length - INITIAL_WINDOW_SIZE);
+  return cut > afterIdx && cut + 1 < collected.length
+    ? collected[cut]
+    : undefined;
+}
 function planIndexStep(
   replies: readonly RelayEvent[],
   previous: readonly ThreadCursor[],
@@ -68,6 +70,8 @@ function planIndexStep(
   minCount: number,
   minSecond: number,
   step: number,
+  rawCount = replies.length,
+  rawLast: ThreadCursor | undefined = replies.at(-1),
 ) {
   const collected = [
     ...previous,
@@ -75,9 +79,8 @@ function planIndexStep(
       .filter((event) => STRICT_WINDOW_KINDS.includes(event.kind))
       .map(({ created_at, id }) => ({ created_at, id })),
   ];
-  const last = replies.at(-1);
   const exhausted =
-    replies.length < limit || !last || (!!cursor && compare(last, cursor) <= 0);
+    rawCount < limit || !rawLast || (!!cursor && compare(rawLast, cursor) <= 0);
   if (collected.length > minCount) {
     const floor = Math.max(
       minSecond,
@@ -87,42 +90,29 @@ function planIndexStep(
       (row, index) => index >= minCount && row.created_at > floor,
     );
     if (upperIdx >= 0) {
-      const upperRow = collected[upperIdx];
-      let endIdx = upperIdx;
-      while (
-        upperRow &&
-        endIdx + 1 < collected.length &&
-        collected[endIdx + 1]?.created_at === upperRow.created_at
-      )
-        endIdx++;
+      const endIdx = endOfSecond(collected, upperIdx);
       const upper = collected[endIdx];
       if (upper && (endIdx + 1 < collected.length || exhausted))
         return {
           outcome: "reached" as const,
           upper,
-          collected,
+          checkpoints: planIndexCheckpoints(collected, upper, exhausted),
           span: endIdx,
-          exhausted,
-        } satisfies IndexStep;
+        };
     }
   }
-  if (exhausted)
+  if (exhausted) {
+    const tail = tailCut(collected, -1);
+    const checkpoints: IndexSlot[] = tail ? [undefined, tail] : [undefined];
     return {
       outcome: "exhausted" as const,
-      collected,
+      checkpoints,
       span: collected.length,
-    } satisfies IndexStep;
+    };
+  }
   if (step + 1 >= MAX_INDEX_STEPS)
-    return {
-      outcome: "capped" as const,
-      collected,
-      span: collected.length,
-    } satisfies IndexStep;
-  return {
-    outcome: "more" as const,
-    next: last,
-    collected,
-  } satisfies IndexStep;
+    return { outcome: "capped" as const, span: collected.length };
+  return { outcome: "more" as const, next: rawLast, collected };
 }
 function planIndexCheckpoints(
   collected: readonly ThreadCursor[],
@@ -130,47 +120,21 @@ function planIndexCheckpoints(
   exhausted: boolean,
 ) {
   const startIdx = collected.findIndex((row) => row.id === upper.id);
-  if (startIdx < 0)
-    return [exhausted ? undefined : null, upper] satisfies (
-      | ThreadCursor
-      | null
-      | undefined
-    )[];
-  const marks: ThreadCursor[] = [upper];
+  const head: IndexSlot = exhausted ? undefined : null;
+  if (startIdx < 0) return [head, upper];
+  const marks: IndexSlot[] = [upper];
   let idx = startIdx;
   while (idx + PAGE_SIZE < collected.length) {
-    let next = idx + PAGE_SIZE;
-    const second = collected[next]?.created_at;
-    while (
-      second !== undefined &&
-      next + 1 < collected.length &&
-      collected[next + 1]?.created_at === second
-    )
-      next++;
+    const next = endOfSecond(collected, idx + PAGE_SIZE);
     if (next + 1 === collected.length && !exhausted) break;
     const mark = collected[next];
     if (!mark) break;
     marks.push(mark);
     idx = next;
   }
-  if (exhausted && collected.length - 1 - idx >= INITIAL_WINDOW_SIZE) {
-    let headCut = collected.length - INITIAL_WINDOW_SIZE;
-    const second = collected[headCut]?.created_at;
-    while (
-      second !== undefined &&
-      headCut + 1 < collected.length &&
-      collected[headCut + 1]?.created_at === second
-    )
-      headCut++;
-    const mark = collected[headCut];
-    if (mark && headCut > idx && headCut + 1 < collected.length)
-      marks.push(mark);
-  }
-  return [exhausted ? undefined : null, ...marks.reverse()] satisfies (
-    | ThreadCursor
-    | null
-    | undefined
-  )[];
+  const tail = exhausted ? tailCut(collected, idx) : undefined;
+  if (tail) marks.push(tail);
+  return [head, ...marks.reverse()];
 }
 
 export type ThreadSnapshot = Readonly<{
@@ -384,7 +348,7 @@ export function createThreadView({
   /** Where each page of the traversal starts (undefined: its origin), plus
    * the continuation past the last page read. Only pages [lo, pages) are
    * resident: the rest were evicted, and are read again from their start. */
-  let starts: (ThreadCursor | null | undefined)[] = [];
+  let starts: IndexSlot[] = [];
   let lo = 0;
   let pages = 0;
   /** The last page read proved more history past it. */
@@ -462,6 +426,7 @@ export function createThreadView({
     for (const event of remote)
       if (isReply(event) && !gone(event)) hold(event.id);
     if (exact) hold(messageId);
+    if (subthreadId) hold(subthreadId);
     hold(pinned);
     const dropped = new Set(
       remote
@@ -791,7 +756,15 @@ export function createThreadView({
     };
     for (const event of remote)
       if (isReply(event) && !outside(event)) holdWindow(event.id);
-    if (exact && (mode !== "older" || rootUnavailable)) holdWindow(messageId);
+    const exactEvent = exact ? byId.get(messageId) : undefined;
+    if (
+      exact &&
+      (mode !== "older" ||
+        rootUnavailable ||
+        !!subthreadId ||
+        (!!exactEvent && !STRICT_WINDOW_KINDS.includes(exactEvent.kind)))
+    )
+      holdWindow(messageId);
     const windowReplies = readable.filter(
       (row) =>
         row.id !== displayedRoot &&
@@ -1161,7 +1134,7 @@ export function createThreadView({
     });
   function commitAnchor(
     anchored: {
-      starts: (ThreadCursor | null | undefined)[];
+      starts: IndexSlot[];
       lo: number;
       pages: number;
       hasMore: boolean;
@@ -1213,33 +1186,38 @@ export function createThreadView({
     minSecond: number,
     ctx: ReadCtx,
     initialBatch?: readonly RelayEvent[],
+    firstLimit = INDEX_STEP_LIMIT,
   ) {
     if (!rootId) return { outcome: "cancelled" as const };
     let collected: readonly ThreadCursor[] = [];
     let cursor: ThreadCursor | undefined = from;
     for (let step = 0; step < MAX_INDEX_STEPS; step++) {
+      const limit = step === 0 ? firstLimit : INDEX_STEP_LIMIT;
       const raw =
         step === 0 && initialBatch
           ? initialBatch
-          : await targetReader.read([indexFilter(INDEX_STEP_LIMIT, cursor)], {
+          : await targetReader.read([indexFilter(limit, cursor)], {
               signal: ctx.owned.signal,
               ...ctx.yielding,
             });
       if (!ctx.active()) return { outcome: "cancelled" as const };
+      const ordered = [...raw].sort(compare);
       const res = planIndexStep(
-        raw.filter(isReply).sort(compare),
+        ordered.filter(isReply),
         collected,
         cursor,
-        INDEX_STEP_LIMIT,
+        limit,
         minCount,
         minSecond,
         step,
+        ordered.length,
+        ordered.at(-1),
       );
       if (res.outcome !== "more") return res;
       collected = res.collected;
       cursor = res.next;
     }
-    return { outcome: "capped" as const, collected, span: collected.length };
+    return { outcome: "capped" as const, span: collected.length };
   }
   async function readAnchoredWindow(
     target: ThreadCursor,
@@ -1253,6 +1231,8 @@ export function createThreadView({
       INDEX_ANCHOR_AHEAD,
       target.created_at,
       ctx,
+      undefined,
+      INDEX_ANCHOR_LIMIT,
     );
     if (found.outcome === "cancelled") return { kind: "cancelled" as const };
     if (found.outcome === "capped")
@@ -1260,10 +1240,8 @@ export function createThreadView({
         "Could not locate the selected message in thread history.",
       );
     const upper = found.outcome === "reached" ? found.upper : undefined;
-    const nextStarts: (ThreadCursor | null | undefined)[] =
-      found.outcome === "reached"
-        ? planIndexCheckpoints(found.collected, found.upper, found.exhausted)
-        : [undefined];
+    const nextStarts: IndexSlot[] =
+      found.outcome === "reached" ? found.checkpoints : [undefined];
     const firstLoaded = nextStarts.length - 1;
     let fullCursor = upper;
     let lastMore = true;
@@ -1364,6 +1342,7 @@ export function createThreadView({
         !subthreadId &&
         id !== rootId &&
         targetEvent &&
+        STRICT_WINDOW_KINDS.includes(targetEvent.kind) &&
         needsAnchorFor(targetEvent)
       ) {
         const retargetActive = () =>
@@ -1514,7 +1493,7 @@ export function createThreadView({
     if (exact && replace && targetStatus !== "ready") targetStatus = "loading";
     // A stream establishment (a reconnect, or a minute renewal) repairs a ready
     // view in the background: it stays ready unless the repair changes it.
-    if (!background || snapshot.status !== "ready")
+    if ((!background && kind !== "back") || snapshot.status !== "ready")
       publishStatus({
         status: "loading",
         error: undefined,
@@ -1607,16 +1586,39 @@ export function createThreadView({
           : reader;
       const rawBackPages: (readonly RelayEvent[])[] = [];
       const backStarts: (ThreadCursor | undefined)[] = [];
-      const windowRead = (
-        signal: AbortSignal,
-        limit = nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
-      ) =>
+      const prevStarts =
+        replace && mode === "older"
+          ? starts.slice(first, first + count + 1)
+          : undefined;
+      const burstPage = (index: number) => {
+        if (!prevStarts || index >= count) return false;
+        const from = first + index > 0 ? prevStarts[index] : undefined;
+        const to = prevStarts[index + 1];
+        return (
+          remote.filter(
+            (event) =>
+              isReply(event) &&
+              (!from || order(event, from) > 0) &&
+              (!to || order(event, to) <= 0),
+          ).length > PAGE_SIZE
+        );
+      };
+      const pageLimit = () =>
+        burstPage(nextPages - first) ||
+        (expandTargetSecond !== undefined &&
+          expandBurst &&
+          nextCursor?.created_at === expandTargetSecond)
+          ? WINDOW_BURST_LIMIT
+          : nextPages === 0
+            ? INITIAL_WINDOW_SIZE
+            : PAGE_SIZE;
+      const windowRead = (signal: AbortSignal) =>
         pageReader().read(
           [
             {
               ...filter,
               kinds: STRICT_WINDOW_KINDS,
-              limit,
+              limit: pageLimit(),
               thread_window: true,
               ...(nextCursor
                 ? { until: nextCursor.created_at, before_id: nextCursor.id }
@@ -1688,7 +1690,7 @@ export function createThreadView({
         }
         if (!speculativeBack) setRemote(union(remote, related(root)));
       }
-      let backPrefix: (ThreadCursor | null | undefined)[] = [];
+      let backPrefix: IndexSlot[] = [];
       if (backFromIndex && boundary && mode !== "legacy") {
         const found = await findIndexUpper(
           boundary,
@@ -1702,13 +1704,7 @@ export function createThreadView({
           throw new Error("Could not load newer replies.");
         const upper = found.outcome === "reached" ? found.upper : undefined;
         backPrefix =
-          found.outcome === "reached"
-            ? planIndexCheckpoints(
-                found.collected,
-                found.upper,
-                found.exhausted,
-              )
-            : [undefined];
+          found.outcome === "reached" ? found.checkpoints : [undefined];
         nextCursor = upper;
         nextPages = upper ? 1 : 0;
       }
@@ -1719,7 +1715,6 @@ export function createThreadView({
       let reached = !kept.size;
       let more = false;
       let oldestRead = Infinity;
-      let prevBackSecond: number | undefined;
       for (
         let page = 0;
         page < count ||
@@ -1743,20 +1738,7 @@ export function createThreadView({
         let bounds: ReturnType<typeof threadBounds> | undefined;
         if (mode !== "legacy") {
           try {
-            const burstBack =
-              speculativeBack &&
-              prevBackSecond !== undefined &&
-              nextCursor?.created_at === prevBackSecond;
-            const pageLimit =
-              burstBack ||
-              (expandTargetSecond !== undefined &&
-                expandBurst &&
-                nextCursor?.created_at === expandTargetSecond)
-                ? WINDOW_BURST_LIMIT
-                : nextPages === 0
-                  ? INITIAL_WINDOW_SIZE
-                  : PAGE_SIZE;
-            const read = firstWindow ?? windowRead(owned.signal, pageLimit);
+            const read = firstWindow ?? windowRead(owned.signal);
             firstWindow = undefined;
             const page = await read;
             if (!active()) return;
@@ -1815,6 +1797,7 @@ export function createThreadView({
           const targetEvent = findReply(deferredExactTarget.id);
           if (
             targetEvent &&
+            STRICT_WINDOW_KINDS.includes(targetEvent.kind) &&
             bounds.hasMore &&
             bounds.cursor &&
             targetEvent.created_at <= bounds.cursor.created_at
@@ -1873,7 +1856,6 @@ export function createThreadView({
           throw new Error(
             "Thread pagination did not advance. Refresh to try again.",
           );
-        if (speculativeBack) prevBackSecond = nextCursor?.created_at;
         nextCursor = bounds
           ? (bounds.cursor ?? undefined)
           : (replies.at(-1) ?? nextCursor);
@@ -1911,16 +1893,17 @@ export function createThreadView({
         throw new Error(
           "Could not load the selected message in thread context.",
         );
+      const spliceHead = (items: IndexSlot[], nextLo?: number) => {
+        starts.splice(0, 1, ...items);
+        const delta = items.length - 1;
+        pages += delta;
+        lo = nextLo ?? lo + delta;
+      };
       // Replies arrived above the window since it left them: the read cap ended
       // short of its boundary, and joining the two ranges would leave a gap.
       if (boundary && more && nextCursor && order(nextCursor, boundary) < 0) {
-        if (backFromIndex) {
-          const inserted = [...backPrefix, ...backStarts];
-          starts.splice(0, 1, ...inserted);
-          const delta = inserted.length - 1;
-          lo += delta;
-          pages += delta;
-        } else if (backStarts.length) {
+        if (backFromIndex) spliceHead([...backPrefix, ...backStarts]);
+        else if (backStarts.length) {
           starts.splice(lo, 0, ...backStarts);
           lo += backStarts.length;
           pages += backStarts.length;
@@ -1954,12 +1937,9 @@ export function createThreadView({
       );
       rootUnavailable = false;
       if (kind === "back") {
-        if (backFromIndex) {
-          const inserted = [...backPrefix, ...backStarts];
-          starts.splice(0, 1, ...inserted);
-          pages += inserted.length - 1;
-          lo = backPrefix.length - 1;
-        } else {
+        if (backFromIndex)
+          spliceHead([...backPrefix, ...backStarts], backPrefix.length - 1);
+        else {
           if (backStarts.length) {
             starts.splice(lo, 0, ...backStarts);
             pages += backStarts.length;
@@ -1967,28 +1947,23 @@ export function createThreadView({
           lo = first;
         }
         if (prefetchCursor && initialIndex && lo === 1 && starts[0] === null) {
+          const orderedPrefetch = [...initialIndex].sort(compare);
           const prefetched = planIndexStep(
-            initialIndex.filter(isReply).sort(compare),
+            orderedPrefetch.filter(isReply),
             [],
             prefetchCursor,
             INDEX_STEP_LIMIT,
             PAGE_SIZE - 1,
             prefetchCursor.created_at,
             0,
+            orderedPrefetch.length,
+            orderedPrefetch.at(-1),
           );
-          if (prefetched.outcome === "reached") {
-            const ahead = planIndexCheckpoints(
-              prefetched.collected,
-              prefetched.upper,
-              prefetched.exhausted,
-            );
-            starts.splice(0, 1, ...ahead);
-            const delta = ahead.length - 1;
-            lo += delta;
-            pages += delta;
-          } else if (prefetched.outcome === "exhausted") {
-            starts[0] = undefined;
-          }
+          if (
+            prefetched.outcome === "reached" ||
+            prefetched.outcome === "exhausted"
+          )
+            spliceHead(prefetched.checkpoints);
         }
       } else {
         if (kind === "latest") {

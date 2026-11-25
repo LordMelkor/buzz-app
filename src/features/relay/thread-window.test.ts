@@ -3338,10 +3338,28 @@ it("pages detached windows in one round trip per page past 500 replies", async (
   view.dispose();
 });
 
-it("handles stale precomputed checkpoints after concurrent arrivals and deletions without skipping or repeating rows", async () => {
-  const rows = Array.from({ length: 180 }, (_, n) => at(n + 1));
+it("resumes unreached backFromIndex reads from saved intermediate checkpoints without repeating index scans", async () => {
+  const rows = [
+    ...Array.from({ length: 90 }, (_, n) => at(n + 1)),
+    message(author, channel, "tie-91", 910, [["e", root.id, "", "reply"]]),
+    message(author, channel, "tie-92", 910, [["e", root.id, "", "reply"]]),
+    ...Array.from({ length: 45 }, (_, n) => at(n + 93)),
+  ];
+  const overflowArrivals = Array.from({ length: 520 }, (_, i) =>
+    message(author, channel, `backdated-${i}`, 500 + Math.floor(i / 2), [
+      ["e", root.id, "", "reply"],
+    ]),
+  );
+  let injectAfterNextIndex = false;
   const serve = pager(rows);
-  const h = await setup((filter) => serve(filter));
+  const h = await setup((filter) => {
+    const result = serve(filter);
+    if (injectAfterNextIndex && !filter.thread_window && filter.depth_limit) {
+      injectAfterNextIndex = false;
+      rows.push(...overflowArrivals);
+    }
+    return result;
+  });
   const view = h.session.thread(channel, at(15).id, {
     exact: true,
     reading: true,
@@ -3349,44 +3367,308 @@ it("handles stale precomputed checkpoints after concurrent arrivals and deletion
   await view.refresh();
   expect(view.snapshot().canLoadBack).toBe(true);
 
-  const deletedIds = new Set<string>();
-  for (let n = 45; n <= 95; n++) deletedIds.add(at(n).id);
-  const kept = rows.filter((row) => !deletedIds.has(row.id));
-  const sameSecondBurst = Array.from({ length: 110 }, (_, i) =>
-    message(author, channel, `burst-${i}`, 1150, [["e", root.id, "", "reply"]]),
-  );
-  const overflowArrivals = Array.from({ length: 515 }, (_, i) =>
-    message(author, channel, `backdated-${i}`, 1450 + Math.floor(i / 2), [
-      ["e", root.id, "", "reply"],
-    ]),
-  );
-  const freshHead = Array.from({ length: 40 }, (_, i) => at(181 + i));
-  rows.length = 0;
-  rows.push(...kept, ...sameSecondBurst, ...overflowArrivals, ...freshHead);
-
   const collected = new Set(view.snapshot().replies.map((row) => row.id));
-  const afterAnchor = h.requests.length;
+  injectAfterNextIndex = true;
+  await view.loadBack();
+  expect(injectAfterNextIndex).toBe(false);
+  for (const row of view.snapshot().replies) collected.add(row.id);
+  const afterFirstBack = h.requests.length;
   let steps = 0;
-  while (view.snapshot().canLoadBack && steps < 20) {
+  while (view.snapshot().canLoadBack && steps < 25) {
     steps++;
     await view.loadBack();
     const pageIds = view.snapshot().replies.map((row) => row.id);
     expect(new Set(pageIds).size).toBe(pageIds.length);
     for (const id of pageIds) collected.add(id);
   }
+  const laterIndexReads = h.requests
+    .slice(afterFirstBack)
+    .flat()
+    .filter((filter) => !filter.thread_window && filter.depth_limit);
+  expect(laterIndexReads).toHaveLength(0);
   expect(view.snapshot().canLoadBack).toBe(false);
-  expect(
-    h.requests
-      .slice(afterAnchor)
-      .flat()
-      .filter((filter) => !filter.thread_window && filter.depth_limit),
-  ).toHaveLength(0);
-  for (const id of deletedIds) expect(collected.has(id)).toBe(false);
-  for (const row of sameSecondBurst) expect(collected.has(row.id)).toBe(true);
   for (const row of overflowArrivals) expect(collected.has(row.id)).toBe(true);
-  for (const row of freshHead) expect(collected.has(row.id)).toBe(true);
-  for (let n = 15; n <= 180; n++) {
-    if (!deletedIds.has(at(n).id)) expect(collected.has(at(n).id)).toBe(true);
+  for (const row of rows.filter((r) => r.created_at >= at(15).created_at))
+    expect(collected.has(row.id)).toBe(true);
+  view.dispose();
+});
+
+it("lands with a 77-row one-page-ahead index preserving 318-367 and handles row 76-77 ties and edits in one landing index read", async () => {
+  const baseRows = Array.from({ length: 640 }, (_, n) => at(n + 1));
+  const expectedLanding = baseRows.slice(317, 367).map((row) => row.id);
+  const check = async (
+    rows: RelayEvent[],
+    extraIndex: RelayEvent[] = [],
+    expectOneWavePage1 = false,
+  ) => {
+    const serve = pager(rows);
+    const h = await setup((filter) => {
+      if (!filter.thread_window && filter.depth_limit && extraIndex.length) {
+        return [...rows, ...extraIndex]
+          .filter(
+            (event) =>
+              filter.thread_cursor === undefined ||
+              event.created_at > filter.thread_cursor ||
+              (event.created_at === filter.thread_cursor &&
+                event.id > (filter.thread_cursor_id ?? "")),
+          )
+          .sort(
+            (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
+          )
+          .slice(0, filter.limit);
+      }
+      return serve(filter);
+    });
+    const target = rows[341];
+    assert.exists(target);
+    const view = h.session.thread(channel, target.id, {
+      exact: true,
+      reading: true,
+    });
+    await view.refresh();
+    const landingIndex = h.requests
+      .flat()
+      .filter((filter) => !filter.thread_window && filter.depth_limit);
+    expect(landingIndex).toHaveLength(1);
+    expect(landingIndex[0]?.limit).toBe(77);
+    expect(view.snapshot().replies.map((row) => row.id)).toEqual(
+      expectedLanding,
+    );
+    const beforePage1 = h.requests.length;
+    await view.loadBack();
+    const page1Reqs = h.requests.slice(beforePage1);
+    if (expectOneWavePage1) {
+      expect(
+        page1Reqs.flat().some((f) => !f.thread_window && f.depth_limit),
+      ).toBe(true);
+      expect(page1Reqs.flat().filter((f) => f.thread_window)).toHaveLength(1);
+    }
+    const seen = new Set(view.snapshot().replies.map((row) => row.id));
+    while (view.snapshot().canLoadBack) {
+      await view.loadBack();
+      for (const row of view.snapshot().replies) seen.add(row.id);
+    }
+    for (const row of rows.slice(341)) expect(seen.has(row.id)).toBe(true);
+    view.dispose();
+  };
+
+  await check(baseRows, [], true);
+
+  const row417 = baseRows[417];
+  const row350 = baseRows[350];
+  assert.exists(row417);
+  assert.exists(row350);
+  const tied76_77 = baseRows.map((row, i) =>
+    i === 418
+      ? message(author, channel, "reply 419 tie", row417.created_at, [
+          ["e", root.id, "", "reply"],
+        ])
+      : row,
+  );
+  await check(tied76_77);
+
+  const editInFirst77 = signed(author, {
+    kind: 40003,
+    created_at: row350.created_at,
+    content: "edited body",
+    tags: [
+      ["h", channel],
+      ["e", root.id, "", "root"],
+      ["e", row350.id, "", "reply"],
+    ],
+  });
+  await check(baseRows, [editInFirst77]);
+});
+
+it("counts raw index rows so a reply-marked edit in a full index batch does not cause premature exhaustion", async () => {
+  const rows = Array.from({ length: 900 }, (_, n) => at(n + 1));
+  const row0 = rows[0];
+  const row110 = rows[110];
+  assert.exists(row0);
+  assert.exists(row110);
+  const markedEdit = signed(author, {
+    kind: 40003,
+    created_at: row110.created_at,
+    content: "edited body",
+    tags: [
+      ["h", channel],
+      ["e", root.id, "", "root"],
+      ["e", row110.id, "", "reply"],
+    ],
+  });
+  const serve = pager(rows);
+  const h = await setup((filter) => {
+    if (!filter.thread_window && filter.depth_limit) {
+      return [...rows, markedEdit]
+        .filter(
+          (event) =>
+            filter.thread_cursor === undefined ||
+            event.created_at > filter.thread_cursor ||
+            (event.created_at === filter.thread_cursor &&
+              event.id > (filter.thread_cursor_id ?? "")),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .slice(0, filter.limit);
+    }
+    return serve(filter);
+  });
+  const view = h.session.thread(channel, row0.id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  let maxSignedPerBack = 0;
+  const seen = new Set(view.snapshot().replies.map((row) => row.id));
+  while (view.snapshot().canLoadBack) {
+    const before = h.requests.length;
+    await view.loadBack();
+    const signedReads = h.requests
+      .slice(before)
+      .flat()
+      .filter((filter) => filter.thread_window).length;
+    maxSignedPerBack = Math.max(maxSignedPerBack, signedReads);
+    for (const row of view.snapshot().replies) seen.add(row.id);
   }
+  expect(maxSignedPerBack).toBe(1);
+  expect(seen.size).toBe(900);
+  view.dispose();
+});
+
+it("retains older branch anchors through strict-window eviction and renders verified off-page subthread selections", async () => {
+  const olderAnchor = message(author, channel, "older anchor", 101, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const olderChild = message(author, channel, "older child", 102, [
+    ["e", root.id, "", "root"],
+    ["e", olderAnchor.id, "", "reply"],
+  ]);
+  const recentAnchor = message(author, channel, "recent anchor", 300, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const offPageChild = message(author, channel, "off-page child", 103, [
+    ["e", root.id, "", "root"],
+    ["e", recentAnchor.id, "", "reply"],
+  ]);
+  const newer = Array.from({ length: 15 }, (_, i) =>
+    message(author, channel, `new ${i}`, 200 + i, [
+      ["e", root.id, "", "reply"],
+    ]),
+  );
+  const rows = [olderAnchor, olderChild, offPageChild, ...newer, recentAnchor];
+  const h = await setup(pager(rows));
+
+  const olderBranch = h.session.thread(channel, olderAnchor.id, {
+    exact: true,
+    subthread: true,
+    reading: true,
+  });
+  await olderBranch.refresh({
+    messageId: olderChild.id,
+    sourceThreadId: root.id,
+  });
+  expect(olderBranch.snapshot().root?.id).toBe(olderAnchor.id);
+  expect(olderBranch.snapshot().targetStatus).toBe("ready");
+  expect(olderBranch.snapshot().replies.map((r) => r.id)).toContain(
+    olderChild.id,
+  );
+  olderBranch.dispose();
+
+  const recentBranch = h.session.thread(channel, recentAnchor.id, {
+    exact: true,
+    subthread: true,
+    reading: true,
+  });
+  await recentBranch.refresh({
+    messageId: offPageChild.id,
+    sourceThreadId: root.id,
+  });
+  expect(recentBranch.snapshot().root?.id).toBe(recentAnchor.id);
+  expect(recentBranch.snapshot().targetStatus).toBe("ready");
+  expect(recentBranch.snapshot().replies.map((r) => r.id)).toContain(
+    offPageChild.id,
+  );
+  recentBranch.dispose();
+});
+
+it("anchors and pages threads of 64 KiB max-content replies within the relay read budget", async () => {
+  const body = "x".repeat(64_000);
+  const rows = Array.from({ length: 220 }, (_, i) =>
+    message(author, channel, body, 200 + i, [["e", root.id, "", "reply"]]),
+  );
+  const h = await setup(pager(rows));
+  const first = rows[0];
+  assert.exists(first);
+  const view = h.session.thread(channel, first.id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  expect(view.snapshot().status).toBe("ready");
+  expect(view.snapshot().targetStatus).toBe("ready");
+  await view.loadBack();
+  expect(view.snapshot().status).toBe("ready");
+  view.dispose();
+});
+
+it("preserves exact navigation and retarget to older kind 40008 legacy diff replies", async () => {
+  const diff = signed(author, {
+    kind: 40008,
+    created_at: 101,
+    content: "@@ -1 +1 @@\n-a\n+b",
+    tags: [
+      ["h", channel],
+      ["e", root.id, "", "reply"],
+    ],
+  });
+  const newer = Array.from({ length: 20 }, (_, i) =>
+    message(author, channel, `new ${i}`, 200 + i, [
+      ["e", root.id, "", "reply"],
+    ]),
+  );
+  const h = await setup(pager([diff, ...newer]));
+
+  const cold = h.session.thread(channel, diff.id, {
+    exact: true,
+    reading: true,
+  });
+  await cold.refresh();
+  expect(cold.snapshot().status).toBe("ready");
+  expect(cold.snapshot().targetStatus).toBe("ready");
+  expect(cold.snapshot().replies.map((row) => row.id)).toContain(diff.id);
+  cold.dispose();
+
+  const open = h.session.thread(channel, root.id, { reading: true });
+  await open.refresh();
+  expect(await open.retarget(diff.id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(open.snapshot().status).toBe("ready");
+  expect(open.snapshot().targetStatus).toBe("ready");
+  expect(open.snapshot().replies.map((row) => row.id)).toContain(diff.id);
+  open.dispose();
+});
+
+it("preserves an anchored same-second burst window across refresh", async () => {
+  const burst = Array.from({ length: 120 }, (_, i) =>
+    message(author, channel, `burst-${i}`, 1001, [["e", root.id, "", "reply"]]),
+  );
+  const after = Array.from({ length: 30 }, (_, i) =>
+    message(author, channel, `after-${i}`, 1002 + i, [
+      ["e", root.id, "", "reply"],
+    ]),
+  );
+  const h = await setup(pager([...burst, ...after]));
+  const target = [...burst].sort((a, b) => a.id.localeCompare(b.id))[0];
+  assert.exists(target);
+  const view = h.session.thread(channel, target.id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  expect(view.snapshot().replies).toHaveLength(120);
+  await view.refresh();
+  expect(view.snapshot().replies).toHaveLength(120);
+  const refreshedIds = new Set(view.snapshot().replies.map((row) => row.id));
+  for (const row of burst) expect(refreshedIds.has(row.id)).toBe(true);
   view.dispose();
 });
