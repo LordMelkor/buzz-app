@@ -901,3 +901,87 @@ test("exact link into 1000-reply thread matches channel-link loading, start plac
     await server.close();
   }
 });
+
+test("queued newer page behind background refresh holds the top visible reply at the 500-row eviction cap", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=342`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    const rows = history.locator("ol [data-message-id]");
+    await expect(
+      history.getByText("Thread reply 342", { exact: true }),
+    ).toBeInViewport();
+    await expect(rows).toHaveCount(50);
+
+    for (let step = 0; step < 9; step++) {
+      const targetCount = (step + 2) * 50;
+      await demandEdge(page, history, "newer");
+      await expect(rows).toHaveCount(targetCount);
+    }
+    await expect(rows).toHaveCount(500);
+    await expect(
+      history.getByText("Thread reply 817", { exact: true }),
+    ).toBeAttached();
+
+    const anchor = await history.evaluate((el) => {
+      el.scrollTop = el.scrollHeight - el.clientHeight;
+      el.dispatchEvent(new Event("scroll"));
+      const top = el.getBoundingClientRect().top;
+      const items = [...el.querySelectorAll("ol [data-message-id]")];
+      const row = items.find(
+        (item) => item.getBoundingClientRect().bottom > top,
+      );
+      return row
+        ? {
+            id: row.dataset.messageId,
+            top: row.getBoundingClientRect().top,
+            text: row.textContent ?? "",
+          }
+        : null;
+    });
+    expect(anchor).not.toBeNull();
+
+    await page.evaluate(() =>
+      window.messagesFixture.holdReconnectRepair(false),
+    );
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.messagesFixture.reconnectRepairPending()),
+      )
+      .toBe(true);
+
+    await history.hover();
+    await page.mouse.wheel(0, 300);
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    await page.evaluate(() => window.messagesFixture.releaseReconnectRepair());
+
+    await expect(
+      history.getByText("Thread reply 867", { exact: true }),
+    ).toBeAttached();
+    await expect(
+      history.getByText("Thread reply 318", { exact: true }),
+    ).toHaveCount(0);
+    await expect(rows).toHaveCount(500);
+
+    const afterTop = await history.evaluate((el, id) => {
+      const row = el.querySelector(`ol [data-message-id="${id}"]`);
+      return row ? row.getBoundingClientRect().top : null;
+    }, anchor.id);
+    expect(afterTop).not.toBeNull();
+    expect(Math.abs(afterTop - anchor.top)).toBeLessThan(2);
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await page
+      .evaluate(() => window.messagesFixture.releaseReconnectRepair())
+      .catch(() => {});
+    await server.close();
+  }
+});

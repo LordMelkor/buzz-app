@@ -510,9 +510,9 @@ Object.assign(window, {
     failOlderPages(count: number) {
       failOlderPages = count;
     },
-    holdReconnectRepair() {
+    holdReconnectRepair(fail = true) {
       repairGate = true;
-      failRepair = true;
+      failRepair = fail;
       established(channelOne);
     },
     reconnectRepairPending() {

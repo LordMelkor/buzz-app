@@ -3590,7 +3590,7 @@ it("retains older branch anchors through strict-window eviction and renders veri
   recentBranch.dispose();
 });
 
-it("anchors and pages threads of 64 KiB max-content replies within the relay read budget", async () => {
+it("anchors and pages threads of 64,000-byte replies within the relay read budget", async () => {
   const body = "x".repeat(64_000);
   const rows = Array.from({ length: 220 }, (_, i) =>
     message(author, channel, body, 200 + i, [["e", root.id, "", "reply"]]),

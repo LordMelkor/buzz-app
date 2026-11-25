@@ -973,7 +973,6 @@ function ThreadMessages({
   >(undefined);
   /** A reader gesture since the last page read: only reading loads pages. */
   const demand = useRef(false);
-  const loadingBack = useRef<{ seen: readonly ChannelMessage[] }>(undefined);
   // The reading anchor's id while its row is detached, until it remounts.
   const remounted = useRef<{ id: string; top: number } | undefined>(undefined);
   const targetAnchor = useRef<number | undefined>(undefined);
@@ -1663,7 +1662,6 @@ function ThreadMessages({
       restSheet();
       if (detached) void view.latest();
       targetAnchor.current = undefined;
-      loadingBack.current = undefined;
       olderAnchor.current = undefined;
       remounted.current = undefined;
       lineTop.current = undefined;
@@ -1792,8 +1790,7 @@ function ThreadMessages({
           if (!anchor.following || lineTop.current !== undefined)
             lineTop.current = element.scrollTop;
         }
-        if (loadingBack.current) loadingBack.current.seen = snapshot.replies;
-        if (snapshot.status !== "loading" && !loadingBack.current) {
+        if (snapshot.status !== "loading") {
           // Only a page that leaves its reader at the latest reply has them
           // follow it again.
           if (!anchor.following)
@@ -2032,7 +2029,6 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element) return;
     // Newer pages were evicted: the latest replies are not below.
-    loadingBack.current = undefined;
     if (detached) void view.latest();
     targetAnchor.current = undefined;
     positioned.current = true;
@@ -2414,7 +2410,6 @@ function ThreadMessages({
       !demand.current ||
       !snapshot.direction ||
       snapshot.status !== "ready" ||
-      (!continues && loadingBack.current) ||
       // Legacy's eager walk owns continuation until its window fills.
       !(continues
         ? snapshot.canLoadMore && (strict || walked)
@@ -2425,17 +2420,7 @@ function ThreadMessages({
       return;
     demand.current = false;
     captureOlderAnchor(element);
-    if (continues) void view.loadMore();
-    else {
-      const token = { seen: snapshot.replies };
-      loadingBack.current = token;
-      void view.loadBack().finally(() => {
-        if (loadingBack.current !== token) return;
-        loadingBack.current = undefined;
-        if (token.seen === view.snapshot().replies)
-          olderAnchor.current = undefined;
-      });
-    }
+    void (continues ? view.loadMore() : view.loadBack());
   };
   const loadOlder = () => loadEdge(true);
   const loadNewer = () => loadEdge(false);
@@ -2923,7 +2908,6 @@ function ThreadMessages({
             if (returnToLatest) {
               setShowJumpToLatest(false);
               setNewMessageCount(0);
-              loadingBack.current = undefined;
               void view.latest();
             }
             if (selectedParent)

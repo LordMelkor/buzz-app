@@ -1493,7 +1493,7 @@ export function createThreadView({
     if (exact && replace && targetStatus !== "ready") targetStatus = "loading";
     // A stream establishment (a reconnect, or a minute renewal) repairs a ready
     // view in the background: it stays ready unless the repair changes it.
-    if ((!background && kind !== "back") || snapshot.status !== "ready")
+    if (!background || snapshot.status !== "ready")
       publishStatus({
         status: "loading",
         error: undefined,
