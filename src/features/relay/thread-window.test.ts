@@ -3776,6 +3776,49 @@ it("positions a ranked branch by its highest-ranking matching descendant", async
   ]);
 });
 
+it.each(["root", "retained parent"] as const)(
+  "repairs the ordered thread's %s overlays on refresh",
+  async (context) => {
+    const parent = at(1);
+    const child = message(author, channel, "ordered child", 20, [
+      ["e", root.id, "", "root"],
+      ["e", parent.id, "", "reply"],
+    ]);
+    const target = context === "root" ? root : parent;
+    const overlays: RelayEvent[] = [];
+    const h = await setup(pager([parent, child], overlays));
+    await h.view.refresh();
+    const installed = nextThreadRead(h.view);
+    h.view.setOrder(
+      {},
+      { ids: [child.id], complete: true, order: "ascending" },
+    );
+    await installed;
+    expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([
+      parent.id,
+      child.id,
+    ]);
+
+    overlays.push(
+      signed(viewer, {
+        kind: 7,
+        created_at: 500,
+        content: "+",
+        tags: [["e", target.id]],
+      }),
+    );
+    await h.view.refresh();
+    const snapshot = h.view.snapshot();
+    const updated =
+      context === "root"
+        ? snapshot.root
+        : snapshot.replies.find((row) => row.id === target.id);
+    expect(updated?.reactions[0]?.events.map((event) => event.id)).toEqual([
+      overlays[0]?.id,
+    ]);
+  },
+);
+
 it("rejects an ordered landing when admission discards the previously verified root", async () => {
   const row = at(1);
   const serve = pager([row]);

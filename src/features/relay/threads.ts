@@ -1511,9 +1511,13 @@ export function createThreadView({
       rawPages,
     };
   }
-  async function readOrderedPage(ids: string[], signal: AbortSignal) {
+  async function readOrderedPage(
+    ids: string[],
+    signal: AbortSignal,
+    repair?: Set<string>,
+  ) {
     let evidence: readonly RelayEvent[] = [];
-    const requested = new Set<string>();
+    const requested = repair ?? new Set<string>();
     for (let round = 0; ids.length && round < 5; round++) {
       for (const id of ids) requested.add(id);
       const batch = await readExact(
@@ -1522,7 +1526,8 @@ export function createThreadView({
         (pending) => {
           staged = union(evidence, pending);
         },
-        (rows) => rows.filter(isReply),
+        (rows) =>
+          rows.filter((row) => isReply(row) || (!!repair && row.id === rootId)),
         true,
       );
       signal.throwIfAborted();
@@ -1533,7 +1538,10 @@ export function createThreadView({
         ),
       ].filter(
         (id): id is string =>
-          !!id && id !== rootId && !requested.has(id) && !remoteIds.has(id),
+          !!id &&
+          id !== rootId &&
+          !requested.has(id) &&
+          (!!repair || !remoteIds.has(id)),
       );
     }
     return evidence;
@@ -1830,6 +1838,7 @@ export function createThreadView({
         "#h": [channelId],
         limit: 1,
       };
+      const repair = replace && orderedSource ? new Set<string>() : undefined;
       const filter: ReadFilter = {
         kinds: [9, 40002, 40008],
         "#h": [channelId],
@@ -1924,12 +1933,12 @@ export function createThreadView({
         // verified root first so channel-less root aux has visibility evidence:
         // the first window's rows are read only after it.
         // Revalidate once per run, not once per page of a retained-range repair.
-        const rootRead = (
-          batchIndex || orderedSource ? targetReader : pageReader()
-        ).read(batchIndex ? [rootFilter, batchIndex] : [rootFilter], {
-          signal: owned.signal,
-          ...yielding,
-        });
+        const rootRead = repair
+          ? readOrderedPage([rootId], owned.signal, repair)
+          : (batchIndex || orderedSource ? targetReader : pageReader()).read(
+              batchIndex ? [rootFilter, batchIndex] : [rootFilter],
+              { signal: owned.signal, ...yielding },
+            );
         // An admitting reader would drop root aux from a window answered
         // before the root; only an unadmitting one overlaps the window.
         if (
@@ -1970,6 +1979,7 @@ export function createThreadView({
         const ids = [...range.ranks.keys()].filter(
           (id) => replace || !orderedWindow?.ranks.has(id),
         );
+        for (const id of ids) repair?.add(id);
         let evidence = root;
         for (let start = 0; start < ids.length; start += PAGE_SIZE) {
           evidence = union(
@@ -1977,6 +1987,7 @@ export function createThreadView({
             await readOrderedPage(
               ids.slice(start, start + PAGE_SIZE),
               owned.signal,
+              repair,
             ),
           );
           if (!active()) return;
