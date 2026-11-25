@@ -1394,7 +1394,9 @@ function ThreadMessages({
     messageId,
     signal: active ? revealSignal : undefined,
     ready:
-      snapshot.targetStatus === "ready" && snapshot.target?.id === messageId,
+      !snapshot.waitingForLegacyWalk &&
+      snapshot.targetStatus === "ready" &&
+      snapshot.target?.id === messageId,
     complete: completeTarget,
     prepare: prepareTarget,
   });

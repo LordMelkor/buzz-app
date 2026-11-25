@@ -3986,12 +3986,14 @@ it.each([false, true])(
     expect(h.view.snapshot().target?.id).toBe(diff.id);
     expect(h.view.snapshot().ordered).toBeUndefined();
     expect(h.view.snapshot().canLoadMore).toBe(true);
+    expect(h.view.snapshot().waitingForLegacyWalk).toBe(legacy || undefined);
     const seen = ids(h);
     for (let page = 0; page < 4 && h.view.snapshot().canLoadMore; page++) {
       await h.view.loadMore();
       for (const id of ids(h)) seen.add(id);
     }
     expect(seen).toEqual(new Set([diff, ...rows].map((row) => row.id)));
+    expect(h.view.snapshot().waitingForLegacyWalk).toBeUndefined();
   },
 );
 

@@ -237,6 +237,7 @@ export type ThreadSnapshot = Readonly<{
   targetStatus?: "loading" | "ready" | "unavailable" | "error" | undefined;
   ordered?: Readonly<OrderedSource> | undefined;
   pinnedTarget?: ChannelMessage | undefined;
+  waitingForLegacyWalk?: true | undefined;
   /** Rows include a closed view's resumed rows, until this view's first
    * refresh settles either way. */
   resumed?: true | undefined;
@@ -245,6 +246,10 @@ export type ThreadSnapshot = Readonly<{
   /** A read failed and waits on session recovery, which retries it. */
   recovering?: true | undefined;
 }>;
+function legacyWalkSettled(next: ThreadSnapshot, recovering: boolean) {
+  return !next.canLoadMore || next.limited || !!next.error || recovering;
+}
+
 /** What a closed ordinary thread last showed. A view opened from it shows
  * these rows at once, as display only: they are never evidence, and the
  * view's first refresh replaces them. */
@@ -423,6 +428,7 @@ export function createThreadView({
   let selectionStaged: readonly RelayEvent[] = [];
   let selectionController: AbortController | undefined;
   let selectionRevision = 0;
+  let waitingForLegacyWalk = false;
   // A selected reply stays in the rows after a retarget back to the root.
   let selectedReply = false;
   // Strict reads require transport-supplied binding authority. Missing scope is
@@ -734,10 +740,12 @@ export function createThreadView({
           !known.has(row.replyParentId) &&
           !remoteIds.has(row.replyParentId),
       );
+    if (legacyWalkSettled(next, !!failed)) waitingForLegacyWalk = false;
     next = {
       ...next,
       seeking: seeking || undefined,
       recovering: failed ? true : undefined,
+      waitingForLegacyWalk: waitingForLegacyWalk || undefined,
     };
     const keys = Object.keys(next) as (keyof ThreadSnapshot)[];
     if (keys.every((key) => next[key] === snapshot[key])) return;
@@ -1277,6 +1285,7 @@ export function createThreadView({
     });
   function stopRun() {
     controller?.abort();
+    waitingForLegacyWalk = false;
     controller = undefined;
     arrivals = [];
     older = false;
@@ -1576,27 +1585,23 @@ export function createThreadView({
       if (!retargetActive()) return "cancelled";
       if (result !== "selected") return result;
       const targetEvent = remote.find((event) => event.id === id);
-      const source = orderedSource;
-      if (source?.spec.ids.includes(id)) {
-        if (!resident) {
-          await run("anchor", false, undefined, false, id, owned);
-          if (!retargetActive()) return "cancelled";
-          if (snapshot.status === "error") return "error";
-          if (!snapshot.replies.some((reply) => reply.id === id))
-            return "unavailable";
-        } else if (controller) {
-          stopRun();
-        }
-      }
-      const hides = !!source && id !== rootId && !source.spec.ids.includes(id);
-      const needsAnchor =
+      const inOrder = orderedSource?.spec.ids.includes(id);
+      const hides = inOrder === false && id !== rootId;
+      if (inOrder && !resident) {
+        await run("anchor", false, undefined, false, id, owned);
+        if (!retargetActive()) return "cancelled";
+        if (snapshot.status === "error") return "error";
+        if (!snapshot.replies.some((reply) => reply.id === id))
+          return "unavailable";
+      } else if (inOrder && controller) stopRun();
+      if (
         mode !== "legacy" &&
         !subthreadId &&
         id !== rootId &&
-        !!targetEvent &&
+        targetEvent &&
         STRICT_WINDOW_KINDS.includes(targetEvent.kind) &&
-        (hides || (!orderedSource && needsAnchorFor(targetEvent)));
-      if (needsAnchor) {
+        (hides || (!orderedSource && needsAnchorFor(targetEvent)))
+      ) {
         const anchored = await readAnchoredWindow(
           targetEvent,
           { owned, active: retargetActive, yielding: {} },
@@ -1624,6 +1629,8 @@ export function createThreadView({
         }
       }
       const select = () => {
+        if (hides) orderedSource = undefined;
+        waitingForLegacyWalk = hides && mode === "legacy";
         selectionRevision++;
         messageId = id;
         exact = true;
@@ -2299,10 +2306,7 @@ export function createThreadView({
         }
         fetched = related(admitted);
       }
-      if (restoreNative) {
-        orderedSource = undefined;
-        restoreNative();
-      }
+      restoreNative?.();
       if (orderedWindow) {
         orderedWindow = undefined;
         sentInOrder.clear();
