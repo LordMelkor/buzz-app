@@ -4105,6 +4105,36 @@ it.each([
   },
 );
 
+it("shows ordered children without a collapse control and keeps native disclosure", () => {
+  const h = messagesHarness();
+  const parent = threadReply("d", row.id);
+  const child = threadReply("e", parent.id);
+  h.snapshot.replies = [parent, child];
+  h.snapshot.ordered = {
+    owner: {},
+    revision: 1,
+    spec: { ids: [child.id], complete: true, order: "ascending" },
+  };
+  h.render();
+  const childRow = () =>
+    h.element.querySelector(`[data-message-id="${child.id}"]`);
+  const collapse = () =>
+    screen.queryByRole("button", { name: "Collapse 1 reply" });
+  expect(childRow()).toBeVisible();
+  expect(collapse()).toBeNull();
+
+  h.snapshot.ordered = undefined;
+  h.render();
+  fireEvent.click(screen.getByRole("button", { name: "View 1 reply" }));
+  expect(childRow()).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Collapse 1 reply" }));
+  expect(childRow()).toBeNull();
+  expect(screen.getByRole("button", { name: "View 1 reply" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+});
+
 it("holds an ordered reply when its branch gains a different displayed parent", () => {
   const h = messagesHarness();
   const original = threadReply("d", row.id);

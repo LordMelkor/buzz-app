@@ -2393,6 +2393,7 @@ function ThreadMessages({
             </>
           )}
           <ReplyBranch
+            collapseAvailable={!ordered}
             message={message}
             hasReplies={!!children?.length}
             layout={continuation ? "continuation" : "thread"}
