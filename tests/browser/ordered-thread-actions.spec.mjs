@@ -14,7 +14,7 @@ test.use({
   video: "retain-on-failure",
 });
 
-async function orderedThread(page, root, ids) {
+async function orderedThread(page, root, ids, first = ids[0]) {
   await page.evaluate(
     ({ rootId, ids }) => {
       window.fixtureReaderOrder = { rootId, ids };
@@ -31,7 +31,7 @@ async function orderedThread(page, root, ids) {
   await thread.getByRole("button", { name: "Apply reader order" }).click();
   await expect(thread.locator("ol [data-message-id]").first()).toHaveAttribute(
     "data-message-id",
-    ids[0],
+    first,
   );
   return thread;
 }
@@ -154,39 +154,64 @@ for (const stopTurn of [false, true]) {
       app.relay.publish("primary", earlier);
       app.relay.publish("primary", later);
       app.threadSummary(request.id, [agent], 2);
-      const thread = await orderedThread(page, request, [later.id, earlier.id]);
+      const response = finalizeEvent(
+        {
+          kind: 9,
+          created_at: now + 3,
+          content: "Public result",
+          tags: [
+            ["h", "alpha"],
+            ["e", request.id, "", "reply"],
+            ["buzz:request", request.id],
+          ],
+        },
+        key,
+      );
+      const ids = [later.id, earlier.id];
+      if (!stopTurn) ids.unshift(response.id);
+      const thread = await orderedThread(page, request, ids, later.id);
       const newest = thread.locator(`[data-message-id="${later.id}"]`);
+      const stops = thread.getByRole("button", {
+        name: "Stop Local tester",
+        exact: true,
+      });
       await expect(newest.locator('[data-state="working"]')).toBeVisible();
       await expect(
         thread.locator(
           `[data-message-id="${earlier.id}"] [data-state="working"]`,
         ),
       ).toHaveCount(0);
+      const stop = newest.getByRole("button", {
+        name: "Stop Local tester",
+        exact: true,
+      });
+      await expect(stops).toHaveCount(1);
+      await expect(stop).toBeVisible();
       if (stopTurn) {
-        const stop = newest.getByRole("button", {
-          name: "Stop Local tester",
-          exact: true,
-        });
-        await expect(
-          thread.getByRole("button", {
-            name: "Stop Local tester",
-            exact: true,
-          }),
-        ).toHaveCount(1);
-        await expect(stop).toBeVisible();
         await stop.click();
         await expect
           .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
           .toEqual([request.id]);
       } else {
+        history.push(response);
+        app.relay.publish("primary", response);
+        await expect(
+          thread.getByText(response.content, { exact: true }),
+        ).toBeVisible();
+        await expect(stops).toHaveCount(1);
+        await expect(stop).toBeVisible();
+        await expect(
+          thread
+            .locator(`[data-message-id="${request.id}"]`)
+            .getByRole("region", { name: "Agent activity on this message" })
+            .getByRole("button", { name: "Stop Local tester", exact: true }),
+        ).toHaveCount(0);
         await page.evaluate(
           (id) => window.localAgentFixture.finish(id, true),
           request.id,
         );
       }
-      await expect(
-        thread.getByRole("button", { name: "Stop Local tester", exact: true }),
-      ).toHaveCount(0);
+      await expect(stops).toHaveCount(0);
       await expect(newest.locator('[data-state="working"]')).toHaveCount(0);
     },
   );
