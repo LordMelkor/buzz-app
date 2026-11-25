@@ -617,3 +617,287 @@ for (const reading of [false, true, "exact"])
       await server.close();
     }
   });
+
+async function startMessagesServer() {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../../", import.meta.url)),
+    configFile: false,
+    envFile: false,
+    plugins: [react()],
+    logLevel: "error",
+    server: { host: "127.0.0.1", port: 0, strictPort: false },
+  });
+  await server.listen();
+  return server;
+}
+
+async function demandEdge(page, history, direction) {
+  await history.evaluate((el, dir) => {
+    el.scrollTop = dir === "older" ? 0 : el.scrollHeight;
+    el.dispatchEvent(new Event("scroll"));
+  }, direction);
+  await history.hover();
+  await page.mouse.wheel(0, direction === "older" ? -300 : 300);
+}
+
+test("exact link to reply 1 shows 2 and 3 below and scrolls down to 1000 past 10 pages", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=1`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    const reply1 = history.getByText("Thread reply 1", { exact: true });
+    await expect(reply1).toBeInViewport();
+    const initialTexts = await history
+      .locator("ol [data-message-id]")
+      .evaluateAll((rows) =>
+        rows.slice(0, 3).map((row) => row.textContent ?? ""),
+      );
+    expect(initialTexts[0]).toContain("Thread reply 1");
+    expect(initialTexts[1]).toContain("Thread reply 2");
+    expect(initialTexts[2]).toContain("Thread reply 3");
+    await expect(
+      history.getByRole("button", { name: "Jump to latest" }),
+    ).toBeVisible();
+
+    for (let step = 0; step < 25; step++) {
+      const last = await history
+        .locator("ol [data-message-id]")
+        .last()
+        .textContent();
+      if (last?.includes("Thread reply 1000")) break;
+      const beforeFilters = await page.evaluate(
+        () => window.messagesFixture.report.filters.length,
+      );
+      await demandEdge(page, history, "newer");
+      await expect
+        .poll(() =>
+          page.evaluate(() => window.messagesFixture.report.filters.length),
+        )
+        .toBeGreaterThan(beforeFilters);
+    }
+    await expect(
+      history.getByText("Thread reply 1000", { exact: true }),
+    ).toBeVisible();
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("exact link to reply 342 shows 343 below and scrolls up to reply 1", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=342`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    const reply342 = history.getByText("Thread reply 342", { exact: true });
+    await expect(reply342).toBeInViewport();
+    const neighborOrder = await history
+      .locator("ol [data-message-id]")
+      .evaluateAll((rows) => {
+        const texts = rows.map((row) => row.textContent ?? "");
+        const idx = texts.findIndex((text) =>
+          text.includes("Thread reply 342"),
+        );
+        return [texts[idx - 1] ?? "", texts[idx] ?? "", texts[idx + 1] ?? ""];
+      });
+    expect(neighborOrder[0]).toContain("Thread reply 341");
+    expect(neighborOrder[1]).toContain("Thread reply 342");
+    expect(neighborOrder[2]).toContain("Thread reply 343");
+
+    for (let step = 0; step < 15; step++) {
+      if (
+        (await history.getByText("Thread reply 1", { exact: true }).count()) > 0
+      )
+        break;
+      const beforeFilters = await page.evaluate(
+        () => window.messagesFixture.report.filters.length,
+      );
+      await demandEdge(page, history, "older");
+      await expect
+        .poll(() =>
+          page.evaluate(() => window.messagesFixture.report.filters.length),
+        )
+        .toBeGreaterThan(beforeFilters);
+    }
+    await expect(
+      history.getByText("Thread reply 1", { exact: true }),
+    ).toBeVisible();
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("exact link to reply 500 keeps paging past 10 pages in both directions", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=500`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    await expect(
+      history.getByText("Thread reply 500", { exact: true }),
+    ).toBeInViewport();
+
+    for (let step = 0; step < 12; step++) {
+      if (
+        (await history.getByText("Thread reply 1", { exact: true }).count()) > 0
+      )
+        break;
+      const beforeFilters = await page.evaluate(
+        () => window.messagesFixture.report.filters.length,
+      );
+      await demandEdge(page, history, "older");
+      await expect
+        .poll(() =>
+          page.evaluate(() => window.messagesFixture.report.filters.length),
+        )
+        .toBeGreaterThan(beforeFilters);
+    }
+    await expect(
+      history.getByText("Thread reply 1", { exact: true }),
+    ).toBeVisible();
+
+    for (let step = 0; step < 25; step++) {
+      if (
+        (await history
+          .getByText("Thread reply 1000", { exact: true })
+          .count()) > 0
+      )
+        break;
+      const beforeFilters = await page.evaluate(
+        () => window.messagesFixture.report.filters.length,
+      );
+      await demandEdge(page, history, "newer");
+      await expect
+        .poll(() =>
+          page.evaluate(() => window.messagesFixture.report.filters.length),
+        )
+        .toBeGreaterThan(beforeFilters);
+    }
+    await expect(
+      history.getByText("Thread reply 1000", { exact: true }),
+    ).toBeVisible();
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("stock 1000-reply open lands at newest reply and detached Jump to latest returns there", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    const replies = history.locator("ol [data-message-id]");
+    await expect(replies).toHaveCount(10);
+    await expect(
+      history.getByText("Thread reply 1000", { exact: true }),
+    ).toBeInViewport();
+    await expect
+      .poll(() =>
+        history.evaluate(
+          (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+        ),
+      )
+      .toBeLessThan(2);
+
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=1`,
+    );
+    await expect(
+      history.getByText("Thread reply 1", { exact: true }),
+    ).toBeInViewport();
+    const jump = history.getByRole("button", { name: "Jump to latest" });
+    await expect(jump).toBeVisible();
+    await jump.click();
+    await expect(replies).toHaveCount(10);
+    await expect(
+      history.getByText("Thread reply 1000", { exact: true }),
+    ).toBeInViewport();
+    await expect(
+      history.getByText("Thread reply 1", { exact: true }),
+    ).toHaveCount(0);
+    await expect(jump).toBeHidden();
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("exact link into 1000-reply thread matches channel-link loading, start placement, highlight and detached Jump to latest", async ({
+  page,
+}) => {
+  const server = await startMessagesServer();
+  const errors = watchPageErrors(page);
+  try {
+    const port = server.httpServer.address().port;
+    await page.goto(
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=342&holdWalk=1`,
+    );
+    const history = page.getByRole("region", { name: "Thread messages" });
+    await expect
+      .poll(() => page.evaluate(() => window.messagesFixture.walkPending()))
+      .toBe(true);
+    await expect(
+      history.getByText("Thread reply 342", { exact: true }),
+    ).toHaveCount(0);
+    await page.evaluate(() => window.messagesFixture.releaseWalk());
+    const targetText = history.getByText("Thread reply 342", { exact: true });
+    await expect(targetText).toBeInViewport();
+    const targetOffset = await history.evaluate((el) => {
+      const items = [...el.querySelectorAll("ol [data-message-id]")];
+      const row = items.find((item) =>
+        item.textContent?.includes("Thread reply 342"),
+      );
+      if (!row) return null;
+      return row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    });
+    expect(targetOffset).not.toBeNull();
+    expect(Math.abs(targetOffset)).toBeLessThan(24);
+    await expect
+      .poll(() =>
+        history.evaluate((el) => {
+          const highlight = window.messagesFixture.styles.messageHighlight;
+          const items = [...el.querySelectorAll("ol [data-message-id]")];
+          const row = items.find((item) =>
+            item.textContent?.includes("Thread reply 342"),
+          );
+          const surface = row?.querySelector("[data-highlight-surface]");
+          return !!surface?.classList.contains(highlight);
+        }),
+      )
+      .toBe(true);
+    await expect(
+      history.getByRole("button", { name: "Jump to latest" }),
+    ).toBeVisible();
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await page
+      .evaluate(() => window.messagesFixture.releaseWalk())
+      .catch(() => {});
+    await server.close();
+  }
+});

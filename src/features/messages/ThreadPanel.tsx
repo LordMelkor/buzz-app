@@ -1040,10 +1040,17 @@ function ThreadMessages({
     targetAnchor.current = selectedOffset();
     setInitialPositioned(true);
     captureResizePosition();
+    const element = scroller.current;
+    if (element) {
+      const bottom =
+        element.scrollHeight - element.clientHeight - element.scrollTop < 80;
+      setShowJumpToLatest(!bottom || detached);
+      if (bottom) setNewMessageCount(0);
+    }
     readingSettled.current = true;
     readingPositioned(scroller.current);
     navigation?.complete({ status: "opened" });
-  }, [captureResizePosition, navigation, selectedOffset]);
+  }, [captureResizePosition, detached, navigation, selectedOffset]);
   const prepareTarget = useCallback(() => {
     follow.current = false;
   }, []);
@@ -1191,6 +1198,7 @@ function ThreadMessages({
     if (
       revealSelected ||
       returning ||
+      detached ||
       (latestRequest && positionedLatestRequest.current === latestRequest) ||
       (navigation && !rootTarget) ||
       (snapshot.status === "ready" && snapshot.root?.id !== messageId)
@@ -1307,6 +1315,7 @@ function ThreadMessages({
     view,
     threadUnread,
     walked,
+    detached,
   ]);
   const [inlineReveal, setInlineReveal] = useState<AbortSignal>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each reveal request needs its own signal.

@@ -6,6 +6,7 @@ import { connectBrokerTransport } from "./transport";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { LiveCallbacks } from "./live";
 import { keypair, message, roster, signed } from "./testing";
+import { compareMessages, eventMs } from "./message-order";
 import { threadBinding, threadAuthority } from "./thread-window";
 import { createThreadView, type ThreadResume } from "./threads";
 
@@ -69,6 +70,7 @@ async function setup(
   answer: (
     filter: ReadFilter,
   ) => readonly RelayEvent[] | Promise<readonly RelayEvent[]>,
+  raw?: (filters: ReadFilter[]) => Response | undefined,
 ) {
   const requests: ReadFilter[][] = [];
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
@@ -80,6 +82,8 @@ async function setup(
       });
     const filters = JSON.parse(options?.body as string) as ReadFilter[];
     requests.push(filters);
+    const direct = raw?.(filters);
+    if (direct) return direct;
     return Response.json((await Promise.all(filters.map(answer))).flat());
   });
   vi.stubGlobal("fetch", fetcher);
@@ -2042,9 +2046,29 @@ const pager =
     overlays: RelayEvent[] = [],
     strictPageSize = Infinity,
   ) =>
-  (filter: ReadFilter): readonly RelayEvent[] => {
-    if (filter.ids) return [root];
+  (filter: ReadFilter) => {
+    if (filter.ids)
+      return [root, ...rows].filter((event) => filter.ids?.includes(event.id));
+    if (!filter.thread_window && filter.depth_limit) {
+      const legacy = [...rows]
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .filter(
+          (row) =>
+            filter.thread_cursor === undefined ||
+            row.created_at > filter.thread_cursor ||
+            (row.created_at === filter.thread_cursor &&
+              row.id > (filter.thread_cursor_id ?? "")),
+        );
+      return legacy.slice(0, filter.limit);
+    }
+    if (!filter.thread_window && filter["#e"])
+      return overlays.filter((event) =>
+        event.tags.some(
+          ([k, id]) => k === "e" && filter["#e"]?.includes(id ?? ""),
+        ),
+      );
     const eligible = [...rows]
+      .filter((row) => !filter.kinds || filter.kinds.includes(row.kind))
       .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
       .filter(
         (row) =>
@@ -2603,4 +2627,766 @@ it("keeps every reply of a busy second when a page boundary falls inside it", as
       boundaryIndex,
     );
   }
+});
+
+it("anchors exact links in a 1000-reply thread around reply 1, 342 and 500 and pages both ways past 10 pages", async () => {
+  const rows = Array.from({ length: 1000 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+
+  const first = h.session.thread(channel, at(1).id, {
+    exact: true,
+    reading: true,
+  });
+  await first.refresh();
+  expect(first.snapshot()).toMatchObject({
+    status: "ready",
+    targetStatus: "ready",
+    target: { id: at(1).id },
+    canLoadMore: false,
+    canLoadBack: true,
+  });
+  const firstIds = first.snapshot().replies.map((row) => row.id);
+  expect(firstIds.slice(0, 3)).toEqual([at(1).id, at(2).id, at(3).id]);
+  expect(
+    h.requests
+      .flat()
+      .filter((filter) => filter.thread_window && filter.include_aux === false),
+  ).toHaveLength(0);
+  expect(
+    h.requests
+      .flat()
+      .some(
+        (filter) =>
+          !filter.thread_window &&
+          filter.depth_limit === 100 &&
+          filter.include_aux === false,
+      ),
+  ).toBe(true);
+  const beforeBack = h.requests.length;
+  await first.loadBack();
+  expect(
+    h.requests
+      .slice(beforeBack)
+      .flat()
+      .filter((filter) => filter.thread_window),
+  ).toHaveLength(1);
+  while (first.snapshot().canLoadBack) await first.loadBack();
+  expect(first.snapshot().replies.at(-1)?.id).toBe(at(1000).id);
+  expect(first.snapshot().canLoadMore).toBe(true);
+  first.dispose();
+
+  const middle = h.session.thread(channel, at(342).id, {
+    exact: true,
+    reading: true,
+  });
+  await middle.refresh();
+  const midIds = middle.snapshot().replies.map((row) => row.id);
+  const idx342 = midIds.indexOf(at(342).id);
+  expect(idx342).toBeGreaterThan(0);
+  expect(midIds[idx342 - 1]).toBe(at(341).id);
+  expect(midIds[idx342 + 1]).toBe(at(343).id);
+  while (middle.snapshot().canLoadMore) await middle.loadMore();
+  expect(middle.snapshot().replies[0]?.id).toBe(at(1).id);
+  middle.dispose();
+
+  const center = h.session.thread(channel, at(500).id, {
+    exact: true,
+    reading: true,
+  });
+  await center.refresh();
+  const centerIds = center.snapshot().replies.map((row) => row.id);
+  const idx500 = centerIds.indexOf(at(500).id);
+  expect(idx500).toBeGreaterThan(0);
+  expect(centerIds[idx500 - 1]).toBe(at(499).id);
+  expect(centerIds[idx500 + 1]).toBe(at(501).id);
+  for (let step = 0; step < 11 && center.snapshot().canLoadMore; step++)
+    await center.loadMore();
+  expect(center.snapshot().replies[0]?.id).toBe(at(1).id);
+  expect(center.snapshot().canLoadBack).toBe(true);
+  for (let step = 0; step < 10 && center.snapshot().canLoadBack; step++)
+    await center.loadBack();
+  expect(center.snapshot().canLoadMore).toBe(true);
+  expect(center.snapshot().canLoadBack).toBe(true);
+  await center.latest();
+  expect(center.snapshot()).toMatchObject({
+    canLoadBack: false,
+    targetStatus: "ready",
+    target: { id: at(500).id },
+  });
+  expect(center.snapshot().replies).toHaveLength(10);
+  expect(center.snapshot().replies.map((row) => row.id)).toEqual(
+    rows.slice(990).map((row) => row.id),
+  );
+  center.dispose();
+});
+
+it("keeps newest-page exact links fast, anchors out-of-window retarget, and isolates failed index anchors", async () => {
+  const rows = Array.from({ length: 1000 }, (_, n) => at(n + 1));
+  let failIndex = false;
+  const h = await setup(pager(rows), (filters) => {
+    if (
+      failIndex &&
+      filters.some(
+        (filter) =>
+          !filter.thread_window &&
+          filter.depth_limit === 100 &&
+          filter.include_aux === false,
+      )
+    )
+      return new Response("{}", { status: 400 });
+    return undefined;
+  });
+
+  const recent = h.session.thread(channel, at(995).id, {
+    exact: true,
+    reading: true,
+  });
+  await recent.refresh();
+  expect(
+    h.requests
+      .flat()
+      .filter((filter) => filter.depth_limit && filter.include_aux === false),
+  ).toHaveLength(0);
+  expect(recent.snapshot().replies).toHaveLength(10);
+  expect(recent.snapshot().canLoadBack).toBe(false);
+  recent.dispose();
+
+  const beforePreview = h.requests.length;
+  const preview = h.session.thread(channel, at(1).id, { exact: true });
+  await preview.refresh();
+  expect(preview.snapshot()).toMatchObject({
+    status: "ready",
+    targetStatus: "ready",
+    target: { id: at(1).id },
+  });
+  expect(
+    h.requests
+      .slice(beforePreview)
+      .flat()
+      .filter((filter) => filter.depth_limit && filter.include_aux === false),
+  ).toHaveLength(0);
+  preview.dispose();
+
+  const seeded = h.session.thread(channel, root.id);
+  expect(seeded.snapshot().root?.id).toBe(root.id);
+  expect(await seeded.retarget(at(1).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(
+    seeded
+      .snapshot()
+      .replies.slice(0, 3)
+      .map((row) => row.id),
+  ).toEqual([at(1).id, at(2).id, at(3).id]);
+  expect(seeded.snapshot().canLoadBack).toBe(true);
+  seeded.dispose();
+
+  const view = h.session.thread(channel, root.id);
+  await view.refresh();
+  const beforeInWindow = h.requests.length;
+  expect(await view.retarget(at(995).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(
+    h.requests
+      .slice(beforeInWindow)
+      .flat()
+      .filter((filter) => filter.thread_window),
+  ).toHaveLength(0);
+
+  vi.useFakeTimers();
+  try {
+    failIndex = true;
+    const failing = view.retarget(at(1).id, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await failing).toBe("error");
+  } finally {
+    failIndex = false;
+    vi.useRealTimers();
+  }
+  expect(view.snapshot().status).toBe("ready");
+  expect(view.snapshot().replies.map((row) => row.id)).toEqual(
+    rows.slice(990).map((row) => row.id),
+  );
+
+  expect(await view.retarget(at(1).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(
+    view
+      .snapshot()
+      .replies.slice(0, 3)
+      .map((row) => row.id),
+  ).toEqual([at(1).id, at(2).id, at(3).id]);
+  expect(view.snapshot().canLoadBack).toBe(true);
+  expect(await view.retarget(at(500).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  expect(view.snapshot().replies.some((row) => row.id === at(1).id)).toBe(
+    false,
+  );
+  expect(view.snapshot().replies.some((row) => row.id === at(500).id)).toBe(
+    true,
+  );
+  view.dispose();
+});
+
+it("keeps mode, admission, and active reads intact until an anchored retarget commits", async () => {
+  const rows = Array.from({ length: 100 }, (_, n) => at(n + 1));
+  const serve = pager(rows);
+  let legacy = false;
+  let holdFull: (() => void) | undefined;
+  let fullRequested = false;
+  const h = await setup(async (filter) => {
+    if (filter.thread_window && legacy) {
+      return [...rows].slice(0, filter.limit);
+    }
+    if (filter.thread_window && filter.include_aux === true) {
+      fullRequested = true;
+      await new Promise<void>((resolve) => {
+        holdFull = resolve;
+      });
+    }
+    return serve(filter);
+  });
+
+  const seeded = h.session.thread(channel, root.id);
+  const cancel = new AbortController();
+  const pending = seeded.retarget(at(1).id, cancel.signal);
+  await vi.waitFor(() => expect(fullRequested).toBe(true));
+  cancel.abort();
+  holdFull?.();
+  expect(await pending).toBe("cancelled");
+
+  legacy = true;
+  await seeded.refresh();
+  expect(seeded.snapshot()).toMatchObject({
+    status: "ready",
+    direction: "forward",
+  });
+  seeded.dispose();
+
+  let dropRootOnAdmit = false;
+  let admittedFull = 0;
+  let holdLoadMore: (() => void) | undefined;
+  let loadMoreSignal: AbortSignal | undefined;
+  let holdAnchorFull: (() => void) | undefined;
+  let anchorFullRequested = false;
+  const view = createThreadView({
+    channelId: channel,
+    messageId: root.id,
+    relayAuthor: relay.pubkey,
+    reader: {
+      async read(filters, settings) {
+        const [f] = filters;
+        assert.exists(f);
+        if (f.thread_window && f.include_aux === true && f.until) {
+          if (!loadMoreSignal) {
+            loadMoreSignal = settings?.signal;
+            await new Promise<void>((resolve) => {
+              holdLoadMore = resolve;
+            });
+          } else {
+            anchorFullRequested = true;
+            await new Promise<void>((resolve) => {
+              holdAnchorFull = resolve;
+            });
+          }
+        }
+        return serve(f);
+      },
+    },
+    seed: root,
+    local: undefined,
+    canAccess: () => true,
+    visible: (events) => events,
+    admit(events) {
+      if (events.some((event) => event.id === at(2).id)) admittedFull++;
+      return dropRootOnAdmit
+        ? events.filter((event) => event.id !== root.id)
+        : events;
+    },
+    notify: () => {},
+  });
+  await view.view.refresh();
+  const loadingOlder = view.view.loadMore();
+  await vi.waitFor(() => expect(loadMoreSignal).toBeDefined());
+  const abortRetarget = new AbortController();
+  const cancelledRetarget = view.view.retarget(at(1).id, abortRetarget.signal);
+  await vi.waitFor(() => expect(anchorFullRequested).toBe(true));
+  abortRetarget.abort();
+  holdAnchorFull?.();
+  expect(await cancelledRetarget).toBe("cancelled");
+  expect(admittedFull).toBe(0);
+  expect(loadMoreSignal?.aborted).toBe(false);
+
+  anchorFullRequested = false;
+  dropRootOnAdmit = true;
+  const failingRetarget = view.view.retarget(
+    at(1).id,
+    new AbortController().signal,
+  );
+  await vi.waitFor(() => expect(anchorFullRequested).toBe(true));
+  holdAnchorFull?.();
+  expect(await failingRetarget).toBe("unavailable");
+  expect(loadMoreSignal?.aborted).toBe(true);
+  expect(view.view.snapshot()).toMatchObject({
+    status: "error",
+    root: undefined,
+    canLoadMore: false,
+    canLoadBack: false,
+  });
+  holdLoadMore?.();
+  await loadingOlder;
+  view.view.dispose();
+});
+
+it("aborts an exact retarget without writing state when a session observer cancels during admission", async () => {
+  const rows = Array.from({ length: 100 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  const view = h.session.thread(channel, at(100).id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  const initialIds = view.snapshot().replies.map((row) => row.id);
+  expect(view.snapshot().target?.id).toBe(at(100).id);
+
+  const cancel = new AbortController();
+  const observer = h.session.observe([
+    { "#h": [channel], kinds: [9], limit: 200 },
+  ]);
+  const unsubscribe = observer.subscribe(() => {
+    if (observer.snapshot().events.some((event) => event.id === at(2).id))
+      cancel.abort();
+  });
+  try {
+    expect(await view.retarget(at(1).id, cancel.signal)).toBe("cancelled");
+    expect(view.snapshot().target?.id).toBe(at(100).id);
+    expect(view.snapshot().replies.map((row) => row.id)).toEqual(initialIds);
+    expect(view.snapshot().canLoadBack).toBe(false);
+  } finally {
+    unsubscribe();
+    observer.dispose();
+    view.dispose();
+  }
+});
+
+it("keeps speculative anchor reads out of other session observers when an ordinary thread cancels", async () => {
+  const rows = Array.from({ length: 100 }, (_, n) => at(n + 1));
+  const serve = pager(rows);
+  let holdFull: (() => void) | undefined;
+  let fullRequested = false;
+  const h = await setup(async (filter) => {
+    if (filter.thread_window && filter.include_aux === true && filter.until) {
+      fullRequested = true;
+      await new Promise<void>((resolve) => {
+        holdFull = resolve;
+      });
+    }
+    return serve(filter);
+  });
+  const view = h.session.thread(channel, root.id);
+  await view.refresh();
+
+  const seen = new Set<string>();
+  const observer = h.session.observe([
+    { "#h": [channel], kinds: [9], limit: 200 },
+  ]);
+  const record = () => {
+    for (const event of observer.snapshot().events) seen.add(event.id);
+  };
+  const unsubscribe = observer.subscribe(record);
+  try {
+    const cancel = new AbortController();
+    const pending = view.retarget(at(1).id, cancel.signal);
+    await vi.waitFor(() => expect(fullRequested).toBe(true));
+    cancel.abort();
+    holdFull?.();
+    expect(await pending).toBe("cancelled");
+    record();
+    expect(seen.has(at(15).id)).toBe(false);
+    expect(seen.has(at(50).id)).toBe(false);
+    expect(seen.has(at(2).id)).toBe(false);
+  } finally {
+    unsubscribe();
+    observer.dispose();
+    view.dispose();
+  }
+});
+
+it("handles same-second ties, non-row events in the index, and unreached newer boundaries without gaps or leaking index rows", async () => {
+  const tied = [
+    ...Array.from({ length: 5 }, (_, i) =>
+      message(author, channel, `early ${i}`, 100 + i, [
+        ["e", root.id, "", "reply"],
+      ]),
+    ),
+    ...Array.from({ length: 12 }, (_, i) =>
+      message(author, channel, `tied ${i}`, 200, [["e", root.id, "", "reply"]]),
+    ),
+    ...Array.from({ length: 2 }, (_, i) =>
+      message(author, channel, `edge ${i}`, 201, [["e", root.id, "", "reply"]]),
+    ),
+    ...Array.from({ length: 28 }, (_, i) =>
+      message(author, channel, `after ${i}`, 202 + i, [
+        ["e", root.id, "", "reply"],
+      ]),
+    ),
+  ];
+  const nonRowDiffs = Array.from({ length: 6 }, (_, i) =>
+    signed(author, {
+      kind: 40008,
+      created_at: 200,
+      content: `diff ${i}`,
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+      ],
+    }),
+  );
+  const nonReplyReaction = signed(author, {
+    kind: 7,
+    created_at: 200,
+    content: "+",
+    tags: [
+      ["h", channel],
+      ["e", root.id],
+    ],
+  });
+  const indexOnly = message(author, channel, "index-only-ghost", 250, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const strictRows = [...tied];
+  const h = await setup((filter) => {
+    if (filter.ids)
+      return [root, ...strictRows].filter((event) =>
+        filter.ids?.includes(event.id),
+      );
+    if (!filter.thread_window && filter.depth_limit) {
+      const legacy = [...strictRows, ...nonRowDiffs, indexOnly]
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .filter(
+          (row) =>
+            filter.thread_cursor === undefined ||
+            row.created_at > filter.thread_cursor ||
+            (row.created_at === filter.thread_cursor &&
+              row.id > (filter.thread_cursor_id ?? "")),
+        );
+      return [nonReplyReaction, ...legacy.slice(0, filter.limit)];
+    }
+    return pager(strictRows)(filter);
+  });
+
+  const observer = h.session.observe([
+    { "#h": [channel], kinds: [9, 40008], limit: 200 },
+  ]);
+  const observed = new Set<string>();
+  const stopObserving = observer.subscribe(() => {
+    for (const event of observer.snapshot().events) observed.add(event.id);
+  });
+  const firstTied = tied[0];
+  assert.exists(firstTied);
+  const exactView = h.session.thread(channel, firstTied.id, {
+    exact: true,
+    reading: true,
+  });
+  try {
+    await exactView.refresh();
+    expect(exactView.snapshot()).toMatchObject({
+      status: "ready",
+      targetStatus: "ready",
+      direction: "older",
+      canLoadMore: false,
+      canLoadBack: true,
+    });
+    const landedIds = new Set(
+      exactView.snapshot().replies.map((row) => row.id),
+    );
+    for (const row of tied.slice(0, 17))
+      expect(landedIds.has(row.id)).toBe(true);
+    for (const diff of nonRowDiffs) {
+      expect(landedIds.has(diff.id)).toBe(false);
+      expect(observed.has(diff.id)).toBe(false);
+    }
+    expect(landedIds.has(indexOnly.id)).toBe(false);
+    expect(observed.has(indexOnly.id)).toBe(false);
+    expect(landedIds.has(nonReplyReaction.id)).toBe(false);
+    while (exactView.snapshot().canLoadBack) await exactView.loadBack();
+    expect(exactView.snapshot()).toMatchObject({
+      status: "ready",
+      canLoadBack: false,
+    });
+    const allIds = new Set(exactView.snapshot().replies.map((row) => row.id));
+    for (const row of tied) expect(allIds.has(row.id)).toBe(true);
+    expect(observed.has(indexOnly.id)).toBe(false);
+  } finally {
+    stopObserving();
+    observer.dispose();
+    exactView.dispose();
+  }
+});
+
+it.each([
+  [
+    "180-of-700 tied burst",
+    () => [
+      ...Array.from({ length: 180 }, (_, n) =>
+        message(author, channel, `tied180-${n}`, 200, [
+          ["e", root.id, "", "reply"],
+        ]),
+      ),
+      ...Array.from({ length: 520 }, (_, n) =>
+        message(author, channel, `after180-${n}`, 201 + n, [
+          ["e", root.id, "", "reply"],
+        ]),
+      ),
+    ],
+    [0, 90],
+  ],
+  [
+    "700 all-tied burst without ms",
+    () =>
+      Array.from({ length: 700 }, (_, n) =>
+        message(author, channel, `tied700-${n}`, 200, [
+          ["e", root.id, "", "reply"],
+        ]),
+      ),
+    [0, 350, 500],
+  ],
+  [
+    "700 all-tied burst with distinct ms",
+    () =>
+      Array.from({ length: 700 }, (_, n) =>
+        message(author, channel, `tied700ms-${n}`, 200, [
+          ["e", root.id, "", "reply"],
+          ["ms", String((n * 37) % 700)],
+        ]),
+      ),
+    [0, 350],
+  ],
+] as const)(
+  "anchors cold exact links across %s in one contiguous rendered run",
+  async (_label, buildRows, picks) => {
+    const rows = buildRows();
+    const ordered = [...rows]
+      .sort((a, b) =>
+        compareMessages(
+          { id: a.id, createdAt: a.created_at, createdAtMs: eventMs(a) },
+          { id: b.id, createdAt: b.created_at, createdAtMs: eventMs(b) },
+        ),
+      )
+      .map((event) => event.id);
+    const h = await setup(pager(rows));
+    for (const pick of picks) {
+      const targetId = ordered[pick];
+      assert.exists(targetId);
+      const view = h.session.thread(channel, targetId, {
+        exact: true,
+        reading: true,
+      });
+      await view.refresh();
+      expect(view.snapshot()).toMatchObject({
+        status: "ready",
+        targetStatus: "ready",
+        target: { id: targetId },
+      });
+      const shownIds = view.snapshot().replies.map((row) => row.id);
+      expect(shownIds).toContain(targetId);
+      const firstIdx = ordered.indexOf(shownIds[0] ?? "");
+      expect(firstIdx).toBeGreaterThan(-1);
+      expect(shownIds).toEqual(
+        ordered.slice(firstIdx, firstIdx + shownIds.length),
+      );
+      view.dispose();
+    }
+  },
+);
+
+it("fails without committing ready or leaking rows when a same-second burst exceeds the anchor cap", async () => {
+  const burst = Array.from({ length: 12 }, (_, n) =>
+    message(author, channel, `overflow-${n}`, 200, [
+      ["e", root.id, "", "reply"],
+    ]),
+  ).sort((a, b) => a.id.localeCompare(b.id));
+  const deepTarget = burst[5];
+  const leakedRow = burst[1];
+  assert.exists(deepTarget);
+  assert.exists(leakedRow);
+  const h = await setup((filter) => {
+    if (filter.ids)
+      return [root, ...burst].filter((event) => filter.ids?.includes(event.id));
+    if (!filter.thread_window && filter.depth_limit) return [];
+    if (!filter.thread_window && filter["#e"]) return [];
+    const eligible = burst.filter(
+      (row) =>
+        filter.until === undefined ||
+        row.created_at < filter.until ||
+        (row.created_at === filter.until && row.id > (filter.before_id ?? "")),
+    );
+    const next = eligible[0];
+    assert.exists(next);
+    return [next, bounds(filter, eligible.length > 1 ? cursorOf(next) : null)];
+  });
+  const seen = new Set<string>();
+  const observer = h.session.observe([
+    { "#h": [channel], kinds: [9], limit: 100 },
+  ]);
+  const stop = observer.subscribe(() => {
+    for (const event of observer.snapshot().events) seen.add(event.id);
+  });
+  const view = h.session.thread(channel, deepTarget.id, {
+    exact: true,
+    reading: true,
+  });
+  try {
+    await view.refresh();
+    expect(view.snapshot().status).toBe("error");
+    expect(view.snapshot().targetStatus).not.toBe("ready");
+    expect(view.snapshot().replies).toHaveLength(0);
+    expect(seen.has(leakedRow.id)).toBe(false);
+  } finally {
+    stop();
+    observer.dispose();
+    view.dispose();
+  }
+});
+
+it("loads reply 50 above reply 51 on an exact link and retarget to reply 51 of 60", async () => {
+  const rows = Array.from({ length: 60 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows));
+  const cold = h.session.thread(channel, at(51).id, {
+    exact: true,
+    reading: true,
+  });
+  await cold.refresh();
+  expect(cold.snapshot()).toMatchObject({
+    status: "ready",
+    targetStatus: "ready",
+    target: { id: at(51).id },
+  });
+  const coldIds = cold.snapshot().replies.map((row) => row.id);
+  const coldIdx = coldIds.indexOf(at(51).id);
+  expect(coldIdx).toBeGreaterThan(0);
+  expect(coldIds[coldIdx - 1]).toBe(at(50).id);
+  cold.dispose();
+
+  const open = h.session.thread(channel, root.id, { reading: true });
+  await open.refresh();
+  expect(open.snapshot().replies.map((row) => row.id)).toEqual(
+    rows.slice(50).map((row) => row.id),
+  );
+  expect(await open.retarget(at(51).id, new AbortController().signal)).toBe(
+    "selected",
+  );
+  const openIds = open.snapshot().replies.map((row) => row.id);
+  const openIdx = openIds.indexOf(at(51).id);
+  expect(openIdx).toBeGreaterThan(0);
+  expect(openIds[openIdx - 1]).toBe(at(50).id);
+  open.dispose();
+});
+
+it("pages detached windows in one round trip per page past 500 replies", async () => {
+  const rows = Array.from({ length: 900 }, (_, n) => at(n + 1));
+  let wave = 0;
+  let activeInWave = 0;
+  let loadBackWaves = 0;
+  let tracking = false;
+  const serve = pager(rows);
+  const h = await setup(async (filter) => {
+    if (tracking) {
+      if (activeInWave === 0) {
+        wave++;
+        loadBackWaves++;
+      }
+      activeInWave++;
+      await Promise.resolve();
+      await Promise.resolve();
+      activeInWave--;
+    }
+    return serve(filter);
+  });
+
+  const mid = h.session.thread(channel, at(342).id, {
+    exact: true,
+    reading: true,
+  });
+  await mid.refresh();
+  expect(mid.snapshot().replies).toHaveLength(50);
+  mid.dispose();
+
+  const view = h.session.thread(channel, at(1).id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  const seen = new Set(view.snapshot().replies.map((row) => row.id));
+  let pagesRead = 0;
+  while (view.snapshot().canLoadBack) {
+    loadBackWaves = 0;
+    tracking = true;
+    await view.loadBack();
+    tracking = false;
+    pagesRead++;
+    expect(loadBackWaves).toBe(1);
+    for (const row of view.snapshot().replies) seen.add(row.id);
+  }
+  expect(pagesRead).toBeGreaterThan(15);
+  expect(wave).toBe(pagesRead);
+  expect(seen.size).toBe(900);
+  expect(view.snapshot().replies.at(-1)?.id).toBe(at(900).id);
+  view.dispose();
+});
+
+it("handles stale precomputed checkpoints after concurrent arrivals and deletions without skipping or repeating rows", async () => {
+  const rows = Array.from({ length: 180 }, (_, n) => at(n + 1));
+  const serve = pager(rows);
+  const h = await setup((filter) => serve(filter));
+  const view = h.session.thread(channel, at(15).id, {
+    exact: true,
+    reading: true,
+  });
+  await view.refresh();
+  expect(view.snapshot().canLoadBack).toBe(true);
+
+  const deletedIds = new Set<string>();
+  for (let n = 45; n <= 95; n++) deletedIds.add(at(n).id);
+  const kept = rows.filter((row) => !deletedIds.has(row.id));
+  const sameSecondBurst = Array.from({ length: 110 }, (_, i) =>
+    message(author, channel, `burst-${i}`, 1150, [["e", root.id, "", "reply"]]),
+  );
+  const overflowArrivals = Array.from({ length: 515 }, (_, i) =>
+    message(author, channel, `backdated-${i}`, 1450 + Math.floor(i / 2), [
+      ["e", root.id, "", "reply"],
+    ]),
+  );
+  const freshHead = Array.from({ length: 40 }, (_, i) => at(181 + i));
+  rows.length = 0;
+  rows.push(...kept, ...sameSecondBurst, ...overflowArrivals, ...freshHead);
+
+  const collected = new Set(view.snapshot().replies.map((row) => row.id));
+  const afterAnchor = h.requests.length;
+  let steps = 0;
+  while (view.snapshot().canLoadBack && steps < 20) {
+    steps++;
+    await view.loadBack();
+    const pageIds = view.snapshot().replies.map((row) => row.id);
+    expect(new Set(pageIds).size).toBe(pageIds.length);
+    for (const id of pageIds) collected.add(id);
+  }
+  expect(view.snapshot().canLoadBack).toBe(false);
+  expect(
+    h.requests
+      .slice(afterAnchor)
+      .flat()
+      .filter((filter) => !filter.thread_window && filter.depth_limit),
+  ).toHaveLength(0);
+  for (const id of deletedIds) expect(collected.has(id)).toBe(false);
+  for (const row of sameSecondBurst) expect(collected.has(row.id)).toBe(true);
+  for (const row of overflowArrivals) expect(collected.has(row.id)).toBe(true);
+  for (const row of freshHead) expect(collected.has(row.id)).toBe(true);
+  for (let n = 15; n <= 180; n++) {
+    if (!deletedIds.has(at(n).id)) expect(collected.has(at(n).id)).toBe(true);
+  }
+  view.dispose();
 });

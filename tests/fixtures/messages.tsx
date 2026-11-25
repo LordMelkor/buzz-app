@@ -37,8 +37,15 @@ import type { ReadFilter, RelayEvent } from "../../src/features/relay/events";
 import type { Attachment } from "../../src/features/relay/contracts";
 import "../../src/shared/styles/globals.css";
 
-const strictWindows = new URLSearchParams(location.search).has("threadWindow");
-const nestedWindow = new URLSearchParams(location.search).has("nestedWindow");
+const searchParams = new URLSearchParams(location.search);
+const strictWindows = searchParams.has("threadWindow");
+const nestedWindow = searchParams.has("nestedWindow");
+const customReplyCount = searchParams.get("replyCount")
+  ? Number(searchParams.get("replyCount"))
+  : undefined;
+const exactReplyIndex = searchParams.get("exactReply")
+  ? Number(searchParams.get("exactReply"))
+  : undefined;
 // The thread's height in px. Without it the thread is as tall as its content
 // allows, which a journey cannot set.
 const threadHeight =
@@ -131,24 +138,32 @@ function channelOf(event: RelayEvent) {
   if (!id) throw new Error("Missing fixture channel");
   return id;
 }
-const replies = roots.flatMap((root) =>
-  Array.from({ length: forwarded ? 1 : strictWindows ? 303 : 60 }, (_, i) =>
-    i === 0 && root === roots[0]
-      ? signed(viewer, {
-          kind: 9,
-          content: "Reply with image",
-          created_at: 10,
-          tags: [
-            ["h", channelOne],
-            ["e", root.id, "", "reply"],
-            ["imeta", `url ${replyAttachment.url}`, "m image/png"],
-          ],
-        })
-      : message(
-          viewer,
-          channelOf(root),
-          i === 59 && root === roots[0]
-            ? `## Markdown reply
+const replies = customReplyCount
+  ? Array.from({ length: customReplyCount }, (_, i) =>
+      message(viewer, channelOne, `Thread reply ${i + 1}`, 10 + i + 1, [
+        ["e", roots[0].id, "", "reply"],
+      ]),
+    )
+  : roots.flatMap((root) =>
+      Array.from(
+        { length: forwarded ? 1 : strictWindows ? 303 : 60 },
+        (_, i) =>
+          i === 0 && root === roots[0]
+            ? signed(viewer, {
+                kind: 9,
+                content: "Reply with image",
+                created_at: 10,
+                tags: [
+                  ["h", channelOne],
+                  ["e", root.id, "", "reply"],
+                  ["imeta", `url ${replyAttachment.url}`, "m image/png"],
+                ],
+              })
+            : message(
+                viewer,
+                channelOf(root),
+                i === 59 && root === roots[0]
+                  ? `## Markdown reply
 **Bold**, *italic*, and ~~done~~
 
 first
@@ -173,22 +188,24 @@ const message = "${"wide-content-".repeat(35)}";
 \`\`\`
 
 [Safe link](https://example.com/path) [Unhandled link](https://example.com/unhandled)`
-            : `${root.content} reply ${i}`,
-          10 + i,
-          [
-            ["e", root.id, "", "reply"],
-            ...(i === 59 && root === roots[0]
-              ? ([
-                  ["emoji", "_lead", "https://emoji.test/lead.png"],
-                  ["emoji", "trail_", "https://emoji.test/trail.png"],
-                ] satisfies string[][])
-              : []),
-          ],
-        ),
-  ),
-);
+                  : `${root.content} reply ${i}`,
+                10 + i,
+                [
+                  ["e", root.id, "", "reply"],
+                  ...(i === 59 && root === roots[0]
+                    ? ([
+                        ["emoji", "_lead", "https://emoji.test/lead.png"],
+                        ["emoji", "trail_", "https://emoji.test/trail.png"],
+                      ] satisfies string[][])
+                    : []),
+                ],
+              ),
+      ),
+    );
 const exactReply = replies[0];
 if (!exactReply) throw new Error("Missing exact reply fixture");
+const exactTarget =
+  exactReplyIndex !== undefined ? replies[exactReplyIndex - 1]?.id : undefined;
 // The oldest reply in the initial window has a parent in page two.
 // Keep the rest of the fixture flat for existing scrollback tests.
 const nestedParent = replies[292];
@@ -235,7 +252,9 @@ const agentReply = signed(agent, {
     ["e", roots[0].id, "", "reply"],
   ],
 });
-const events = [...roots, ...replies, exactReaction, agentReply];
+const events = customReplyCount
+  ? [...roots, ...replies]
+  : [...roots, ...replies, exactReaction, agentReply];
 
 function createClipboardGate() {
   let release = () => {};
@@ -262,9 +281,11 @@ let repairGate = false;
 let failRepair = false;
 const rejected = new Set<string>();
 let releaseOlderPage: (() => void) | undefined;
+let releaseWalk: (() => void) | undefined;
+let holdWalk = searchParams.has("holdWalk");
 // The thread reads the page that holds the parent of a loaded reply on its own,
 // so a journey that holds or fails that read says so before the thread opens.
-let holdOlderPage = new URLSearchParams(location.search).has("holdOlderPage");
+let holdOlderPage = searchParams.has("holdOlderPage");
 let failOlderPages = Number(
   new URLSearchParams(location.search).get("failOlderPages") ?? 0,
 );
@@ -341,6 +362,13 @@ const owner = createRelaySession({
             if (!rootId) throw new Error("Missing fixture thread root");
             report.pages.push(rootId);
             report.filters.push(filter);
+            if (holdWalk && filter.include_aux === false) {
+              await new Promise<void>((resolve) => {
+                releaseWalk = resolve;
+              });
+              holdWalk = false;
+              releaseWalk = undefined;
+            }
             if (filter.thread_window) {
               if (holdOlderPage && filter.until !== undefined) {
                 await new Promise<void>((resolve) => {
@@ -382,7 +410,7 @@ const owner = createRelaySession({
                 filter.until === undefined
                   ? null
                   : [filter.until, filter.before_id],
-                true,
+                filter.include_aux ?? false,
               ]);
               const digest = [
                 ...new Uint8Array(
@@ -472,6 +500,12 @@ Object.assign(window, {
     },
     releaseOlderPage() {
       releaseOlderPage?.();
+    },
+    walkPending() {
+      return !!releaseWalk;
+    },
+    releaseWalk() {
+      releaseWalk?.();
     },
     failOlderPages(count: number) {
       failOlderPages = count;
@@ -617,8 +651,8 @@ function Fixture() {
       scope={scope}
       channelId={channelId}
       channelName={channelId}
-      messageId={exactChild ?? root.id}
-      revealSelected={exactChild !== undefined}
+      messageId={exactTarget ?? exactChild ?? root.id}
+      revealSelected={exactTarget !== undefined || exactChild !== undefined}
       close={() => select(0)}
       parent={threadParent}
       onOpenLink={(url) => {
