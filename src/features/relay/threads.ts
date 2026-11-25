@@ -1139,12 +1139,14 @@ export function createThreadView({
       ),
     );
     signal.throwIfAborted();
-    if (!rows.length) return [];
+    if (!rows.length && !paginate) return [];
     stage(rows);
     const direct = await overlays;
     signal.throwIfAborted();
     const rowIds = new Set(rows.map((row) => row.id));
-    let evidence = union(rows, [...overlayClosure(direct, rowIds)]);
+    let evidence = union(rows, [
+      ...overlayClosure(direct, rowIds, paginate ? new Set(ids) : undefined),
+    ]);
     stage(evidence);
     const overlayIds = union(remote, evidence)
       .filter(

@@ -3819,6 +3819,46 @@ it.each(["root", "retained parent"] as const)(
   },
 );
 
+it.each([false, true])(
+  "removes a deleted resident on ordered refresh (surviving sibling: %s)",
+  async (hasSibling) => {
+    const deleted = at(1);
+    const siblings = hasSibling ? [at(2)] : [];
+    const overlays: RelayEvent[] = [];
+    const rows = [deleted, ...siblings];
+    const h = await setup((filter) => pager(rows, overlays)(filter));
+    await h.view.refresh();
+    const installed = nextThreadRead(h.view);
+    h.view.setOrder(
+      {},
+      {
+        ids: rows.map((row) => row.id),
+        complete: true,
+        order: "ascending",
+      },
+    );
+    await installed;
+    expect(h.view.snapshot().replies.map((row) => row.id)).toContain(
+      deleted.id,
+    );
+
+    rows.shift();
+    overlays.push(
+      signed(author, {
+        kind: 5,
+        created_at: 500,
+        content: "",
+        tags: [["e", deleted.id]],
+      }),
+    );
+    await h.view.refresh();
+    expect(h.view.snapshot().status).toBe("ready");
+    expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(
+      siblings.map((row) => row.id),
+    );
+  },
+);
+
 it("rejects an ordered landing when admission discards the previously verified root", async () => {
   const row = at(1);
   const serve = pager([row]);
