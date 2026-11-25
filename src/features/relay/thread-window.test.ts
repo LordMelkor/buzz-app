@@ -3725,7 +3725,7 @@ it("hydrates every reaction when a plugin slice crosses the overlay limit", asyn
   await settled;
 
   expect(h.view.snapshot()).toMatchObject({ status: "ready" });
-  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual(order);
+  expect(h.view.snapshot().displayReplies?.map((row) => row.id)).toEqual(order);
   for (const row of h.view.snapshot().replies)
     expect(row.reactions[0]?.events).toHaveLength(readers.length);
 });
@@ -3763,7 +3763,13 @@ it("positions a ranked branch by its highest-ranking matching descendant", async
     { ids: [child.id, other.id], complete: true, order: "ranked" },
   );
   await settled;
-  expect(h.view.snapshot().replies.map((row) => row.id)).toEqual([
+  const snapshot = h.view.snapshot();
+  expect(snapshot.replies.map((row) => row.id)).toEqual([
+    parent.id,
+    other.id,
+    child.id,
+  ]);
+  expect(snapshot.displayReplies?.map((row) => row.id)).toEqual([
     parent.id,
     child.id,
     other.id,

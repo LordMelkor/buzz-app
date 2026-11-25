@@ -189,6 +189,7 @@ function orderReplies(
   replies: readonly ChannelMessage[],
   ranks: ReadonlyMap<string, number>,
   unranked: number,
+  previous: readonly ChannelMessage[] | undefined,
 ) {
   const byId = new Map(replies.map((reply) => [reply.id, reply]));
   const ancestors = new Map<string, number>();
@@ -207,13 +208,18 @@ function orderReplies(
   }
   const rankOf = (row: ChannelMessage) =>
     ranks.get(row.id) ?? ancestors.get(row.id) ?? unranked;
-  return [...replies].sort((a, b) => rankOf(a) - rankOf(b));
+  const next = [...replies].sort((a, b) => rankOf(a) - rankOf(b));
+  return previous?.length === next.length &&
+    previous.every((row, index) => row === next[index])
+    ? previous
+    : Object.freeze(next);
 }
 
 export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
   replies: readonly ChannelMessage[];
+  displayReplies?: readonly ChannelMessage[] | undefined;
   error: string | undefined;
   /** Continuation is possible, not a claim about total thread size or exhaustion. */
   canLoadMore: boolean;
@@ -908,19 +914,11 @@ export function createThreadView({
         )
           keepRow(row.id);
     }
-    const chronological = (
+    const nextReplies = (
       cutKeep.size
         ? windowReplies.filter((row) => cutKeep.has(row.id))
         : windowReplies
     ).sort(compareMessages);
-    const source = orderedWindow?.source;
-    const nextReplies = orderedWindow
-      ? orderReplies(
-          chronological,
-          orderedWindow.ranks,
-          orderedWindow.source.spec.order === "descending" ? -1 : Infinity,
-        )
-      : chronological;
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
     let nextRoot = !rootUnavailable
@@ -942,12 +940,21 @@ export function createThreadView({
       snapshot.replies.every((row, index) => row === nextReplies[index])
         ? snapshot.replies
         : Object.freeze(nextReplies);
+    const displayReplies = orderedWindow
+      ? orderReplies(
+          replies,
+          orderedWindow.ranks,
+          orderedWindow.source.spec.order === "descending" ? -1 : Infinity,
+          snapshot.displayReplies,
+        )
+      : undefined;
     emit({
       ...snapshot,
       ...patch,
       root: nextRoot,
       replies,
-      ordered: source,
+      displayReplies,
+      ordered: orderedWindow?.source,
       pinnedTarget,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),

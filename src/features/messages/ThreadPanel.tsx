@@ -769,21 +769,29 @@ function ThreadMessages({
     const current = view.snapshot();
     return current.status === "ready" ? current.root : undefined;
   }, [view]);
-  const tree = useMemo(
+  const chronologicalTree = useMemo(
     () => replyTree(snapshot.replies, snapshot.root?.id),
     [snapshot.replies, snapshot.root?.id],
+  );
+  const displayReplies = snapshot.displayReplies ?? snapshot.replies;
+  const tree = useMemo(
+    () =>
+      snapshot.displayReplies
+        ? replyTree(snapshot.displayReplies, snapshot.root?.id)
+        : chronologicalTree,
+    [chronologicalTree, snapshot.displayReplies, snapshot.root?.id],
   );
   const branchReplies = useMemo(() => {
     const branches = new Map<string, ChannelMessage[]>();
     for (const reply of snapshot.replies) {
-      for (const ancestor of tree.ancestors(reply.id)) {
+      for (const ancestor of chronologicalTree.ancestors(reply.id)) {
         const replies = branches.get(ancestor) ?? [];
         replies.push(reply);
         branches.set(ancestor, replies);
       }
     }
     return branches;
-  }, [tree, snapshot.replies]);
+  }, [chronologicalTree, snapshot.replies]);
   const subscribeUnread = useCallback(
     (listener: () => void) =>
       session.unread.subscribe(
@@ -1189,7 +1197,7 @@ function ThreadMessages({
     });
   const unreadBoundary = boundary.id;
   const shownBoundary = ordered
-    ? snapshot.replies.find(
+    ? displayReplies.find(
         (row) =>
           order === "ascending" &&
           readIds?.has(row.id) &&
@@ -1506,22 +1514,17 @@ function ThreadMessages({
   // branches do not mount their rows.
   // Each displayed level is projected alone, but a signed claim may name a
   // request loaded at another level.
-  const loadedRows = useMemo(
-    () =>
-      snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
-    [snapshot.root, snapshot.replies],
-  );
   const rootReplies = useMemo(
     () =>
       activityPresentation(
-        tree.children.get(undefined) ?? [],
+        chronologicalTree.children.get(undefined) ?? [],
         activitySnapshot,
         agentPubkeys,
         rootId,
         undefined,
-        loadedRows,
+        rows,
       ),
-    [tree, activitySnapshot, agentPubkeys, rootId, loadedRows],
+    [chronologicalTree, activitySnapshot, agentPubkeys, rootId, rows],
   );
   const liveAgents = useLiveConversationAgents(session, channelId, rootId);
   const lastMessage = publicMessageNeighbor(rows, rows.length, -1);
@@ -2051,7 +2054,7 @@ function ThreadMessages({
     sent,
     detached,
     snapshot.status,
-    snapshot.replies,
+    displayReplies,
     expanded,
     captureResizePosition,
   ]);
@@ -2161,7 +2164,7 @@ function ThreadMessages({
     ? new Date(snapshot.root.createdAt * 1000).toDateString()
     : undefined;
   function renderReplies(parent: string | undefined, depth = 0): ReactNode {
-    const chronologicalSiblings = tree.children.get(parent) ?? [];
+    const chronologicalSiblings = chronologicalTree.children.get(parent) ?? [];
     // Outcome captions stay within one displayed level, so a collapsed branch
     // cannot hide the reply that owns a request's outcome.
     const requestRows = new Map(
@@ -2176,7 +2179,7 @@ function ThreadMessages({
       parent ?? rootId,
       // A failure with replies needs its own visible branch controls.
       (failure) => !tree.children.get(failure.id)?.length,
-      loadedRows,
+      rows,
     );
     const groups = ordered
       ? []
@@ -2186,7 +2189,7 @@ function ThreadMessages({
         ].filter((group) =>
           group.ids.every((id) => !tree.children.get(id)?.length),
         );
-    const siblings = chronologicalSiblings;
+    const siblings = tree.children.get(parent) ?? [];
     const groupsByFirst = new Map(groups.map((group) => [group.ids[0], group]));
     const groupedIds = new Set(groups.flatMap((group) => group.ids));
     // A group stays open while any of its rows was opened, so one that gains
