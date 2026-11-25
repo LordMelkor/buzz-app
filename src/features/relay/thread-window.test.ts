@@ -4021,3 +4021,88 @@ it("keeps the old committed order revision and rows until a replacement succeeds
     replacement.id,
   ]);
 });
+
+it.each([
+  { name: "applying an order without a resident match", clear: false },
+  { name: "clearing an order without a place", clear: true },
+])(
+  "settles the requested thread view after relay recovery when $name",
+  async ({ clear }) => {
+    const rows = Array.from({ length: 80 }, (_, index) => at(index + 1));
+    const first = at(1);
+    const spec = {
+      ids: [first.id],
+      complete: true,
+      order: "ascending" as const,
+    };
+    const owner = {};
+
+    async function openView(read?: Parameters<typeof setup>[1]) {
+      const h = await setup(pager(rows), read);
+      h.traffic.state({ status: "connected", routes: [] });
+      const view = h.session.thread(channel, root.id, { reading: true });
+      await view.refresh();
+      if (clear) {
+        const installed = nextThreadRead(view);
+        view.setOrder(owner, spec);
+        await installed;
+      }
+      return { h, view };
+    }
+
+    const healthy = await openView();
+    const ready = nextThreadRead(healthy.view);
+    healthy.view.setOrder(owner, clear ? null : spec);
+    await ready;
+    const expected = healthy.view.snapshot();
+    expect(expected.status).toBe("ready");
+    healthy.view.dispose();
+    healthy.h.dispose();
+
+    let down = false;
+    const sent = readGate();
+    const { h, view } = await openView((filters) => {
+      if (
+        down &&
+        filters.some((filter) =>
+          clear ? filter.thread_window : filter.ids?.includes(first.id),
+        )
+      ) {
+        sent.resolve();
+        return Response.json({}, { status: 502 });
+      }
+    });
+    const before = view.snapshot().replies;
+    const recovery = h.session.recovery;
+    assert.exists(recovery);
+
+    const settled = readGate();
+    const unsubscribe = recovery.subscribe(() => {
+      if (!recovery.snapshot().recovering) settled.resolve();
+    });
+    vi.useFakeTimers();
+    try {
+      down = true;
+      expect(view.setOrder(owner, clear ? null : spec)).toBeTypeOf("number");
+      await sent.promise;
+      for (let retry = 0; retry < 3; retry++)
+        await vi.advanceTimersToNextTimerAsync();
+      expect(recovery.snapshot().recovering).toBe(true);
+      expect(view.snapshot().replies).toBe(before);
+
+      down = false;
+      await vi.advanceTimersToNextTimerAsync();
+      await settled.promise;
+      const after = view.snapshot();
+      expect(after.status).toBe(expected.status);
+      expect(after.ordered?.revision).toBe(expected.ordered?.revision);
+      expect(after.replies.map((row) => row.id)).toEqual(
+        expected.replies.map((row) => row.id),
+      );
+    } finally {
+      unsubscribe();
+      view.dispose();
+      vi.useRealTimers();
+    }
+  },
+);

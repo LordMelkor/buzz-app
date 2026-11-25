@@ -617,7 +617,8 @@ export function createThreadView({
    * after it: `true`, or the frontier to read to. */
   let older: (() => number) | boolean = false;
   /** A window move requested while a read runs or a quiet failure waits. */
-  let queued: false | "back" | "latest" | { anchor: string } = false;
+  let queued: false | "back" | "latest" | { anchor: string | undefined } =
+    false;
   /** The read that failed transiently, which session recovery retries. */
   let failed: "refresh" | "older" | undefined;
   /** The read running is one for a missing parent, or `null` once the relay
@@ -2370,7 +2371,7 @@ export function createThreadView({
             queued !== "latest"
           )
             queued = kind;
-          else if (kind === "anchor" && anchorTarget && !queued)
+          else if (kind === "anchor" && !queued)
             queued = { anchor: anchorTarget };
           publishStatus({});
         } else if (sought && !rootUnavailable) {
