@@ -2190,6 +2190,7 @@ function ThreadMessages({
           group.ids.every((id) => !tree.children.get(id)?.length),
         );
     const siblings = tree.children.get(parent) ?? [];
+    const liveGroups = ordered ? rootPresentation.groups : [];
     const groupsByFirst = new Map(groups.map((group) => [group.ids[0], group]));
     const groupedIds = new Set(groups.flatMap((group) => group.ids));
     // A group stays open while any of its rows was opened, so one that gains
@@ -2242,6 +2243,9 @@ function ThreadMessages({
         const requestId = presentation.replyRequests.get(row.id);
         return (
           <MessageRow
+            stop={liveGroups.find(
+              (group) => group.workingUpdate?.id === row.id,
+            )}
             representedAgents={stableActivity.agents(
               row.id,
               presentation.representedAgents.get(row.id),

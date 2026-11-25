@@ -96,71 +96,98 @@ test.describe("remembered thread recipients", () => {
   });
 });
 
-test("the newest update owns working status until the turn settles", async ({
-  page,
-  app,
-}) => {
-  await open(page, app);
-  const key = new Uint8Array(32);
-  key[31] = 1;
-  const agent = getPublicKey(key);
-  const now = Math.floor(Date.now() / 1000);
-  const request = app.sign({
-    kind: 9,
-    created_at: now,
-    content: "Check the fixture",
-    tags: [
-      ["h", "alpha"],
-      ["p", agent],
-    ],
-  });
-  const history = app.histories.get("primary/alpha");
-  history.push(request);
-  app.relay.publish("primary", request);
-  await expect
-    .poll(() =>
-      page.evaluate(
-        (id) => window.localAgentFixture?.pending().includes(id),
-        request.id,
-      ),
-    )
-    .toBe(true);
-  await page.evaluate(
-    (id) => window.localAgentFixture.handover(id),
-    request.id,
-  );
-  const [earlier, later] = [
-    "Inspecting the first detail",
-    "Checking the second detail",
-  ].map((content, index) =>
-    finalizeEvent(
-      {
+for (const stopTurn of [false, true]) {
+  test(
+    stopTurn
+      ? "the newest update can stop its active request"
+      : "the newest update owns working status until the turn settles",
+    async ({ page, app }) => {
+      await open(page, app);
+      const key = new Uint8Array(32);
+      key[31] = 1;
+      const agent = getPublicKey(key);
+      const now = Math.floor(Date.now() / 1000);
+      const request = app.sign({
         kind: 9,
-        created_at: now + index + 1,
-        content,
+        created_at: now,
+        content: "Check the fixture",
         tags: [
           ["h", "alpha"],
-          ["e", request.id, "", "reply"],
-          ["buzz:request", request.id],
-          ["audience", "agents"],
+          ["p", agent],
         ],
-      },
-      key,
-    ),
+      });
+      const history = app.histories.get("primary/alpha");
+      history.push(request);
+      app.relay.publish("primary", request);
+      await expect
+        .poll(() =>
+          page.evaluate(
+            (id) => window.localAgentFixture?.pending().includes(id),
+            request.id,
+          ),
+        )
+        .toBe(true);
+      await page.evaluate(
+        (id) => window.localAgentFixture.handover(id),
+        request.id,
+      );
+      const [earlier, later] = [
+        "Inspecting the first detail",
+        "Checking the second detail",
+      ].map((content, index) =>
+        finalizeEvent(
+          {
+            kind: 9,
+            created_at: now + index + 1,
+            content,
+            tags: [
+              ["h", "alpha"],
+              ["e", request.id, "", "reply"],
+              ["buzz:request", request.id],
+              ["audience", "agents"],
+            ],
+          },
+          key,
+        ),
+      );
+      history.push(earlier, later);
+      app.relay.publish("primary", earlier);
+      app.relay.publish("primary", later);
+      app.threadSummary(request.id, [agent], 2);
+      const thread = await orderedThread(page, request, [later.id, earlier.id]);
+      const newest = thread.locator(`[data-message-id="${later.id}"]`);
+      await expect(newest.locator('[data-state="working"]')).toBeVisible();
+      await expect(
+        thread.locator(
+          `[data-message-id="${earlier.id}"] [data-state="working"]`,
+        ),
+      ).toHaveCount(0);
+      if (stopTurn) {
+        const stop = newest.getByRole("button", {
+          name: "Stop Local tester",
+          exact: true,
+        });
+        await expect(
+          thread.getByRole("button", {
+            name: "Stop Local tester",
+            exact: true,
+          }),
+        ).toHaveCount(1);
+        await expect(stop).toBeVisible();
+        await stop.click();
+        await expect
+          .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
+          .toEqual([request.id]);
+      } else {
+        await page.evaluate(
+          (id) => window.localAgentFixture.finish(id, true),
+          request.id,
+        );
+      }
+      await expect(
+        thread.getByRole("button", { name: "Stop Local tester", exact: true }),
+      ).toHaveCount(0);
+      await expect(newest.locator('[data-state="working"]')).toHaveCount(0);
+    },
   );
-  history.push(earlier, later);
-  app.relay.publish("primary", earlier);
-  app.relay.publish("primary", later);
-  app.threadSummary(request.id, [agent], 2);
-  const thread = await orderedThread(page, request, [later.id, earlier.id]);
-  const newest = thread.locator(`[data-message-id="${later.id}"]`);
-  await expect(newest.locator('[data-state="working"]')).toBeVisible();
-  await expect(
-    thread.locator(`[data-message-id="${earlier.id}"] [data-state="working"]`),
-  ).toHaveCount(0);
-  await page.evaluate(
-    (id) => window.localAgentFixture.finish(id, true),
-    request.id,
-  );
-  await expect(newest.locator('[data-state="working"]')).toHaveCount(0);
-});
+}

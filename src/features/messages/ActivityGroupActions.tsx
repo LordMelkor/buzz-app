@@ -37,10 +37,12 @@ export function ActivityGroupActions({
   canOpen,
   returnFocus,
   active,
+  stopOnly,
 }: {
   returnFocus: RefObject<HTMLButtonElement | null>;
   /** False while the history is collapsed; a pending stop keeps tracking. */
   active: boolean;
+  stopOnly?: boolean;
   session: RelaySession;
   group: ActivityPresentation;
   profiles: ReadonlyMap<string, Profile>;
@@ -146,6 +148,7 @@ export function ActivityGroupActions({
       {work
         .filter(
           (entry) =>
+            !stopOnly &&
             entry.lifecycle &&
             entry.state === "error" &&
             !entry.dismissed &&
