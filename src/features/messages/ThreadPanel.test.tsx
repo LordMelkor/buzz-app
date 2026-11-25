@@ -3844,3 +3844,74 @@ it("reveals a completed step selected by an exact thread link", async () => {
     screen.getByRole("button", { name: /Collapse activity history/ }),
   ).toBeVisible();
 });
+
+it("waits for reader input instead of filling a short window opened off the latest edge", () => {
+  const h = messagesHarness();
+  h.resize(800);
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.canLoadBack = true;
+  h.snapshot.replies = [
+    { ...row, id: "3".repeat(64), threadRootId: row.id, replyParentId: row.id },
+  ];
+  h.render();
+  expect(h.view.loadMore).not.toHaveBeenCalled();
+});
+
+it.each([
+  {
+    behavior:
+      "holds reading position when a newer page lands while still off the latest edge",
+    scrollWhileLoading: false,
+    reachesLatest: false,
+    expectedScrollTop: 3400,
+  },
+  {
+    behavior:
+      "follows live replies after scrolling back to the bottom during the final newer page",
+    scrollWhileLoading: true,
+    reachesLatest: true,
+    expectedScrollTop: 4000,
+  },
+])("$behavior", ({ scrollWhileLoading, reachesLatest, expectedScrollTop }) => {
+  const h = messagesHarness();
+  const id = "3".repeat(64);
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.canLoadBack = true;
+  h.snapshot.replies = [
+    { ...row, id, threadRootId: row.id, replyParentId: row.id },
+  ];
+  h.render();
+  const replyEl = h.element.querySelector<HTMLElement>(
+    `ol [data-message-id="${id}"]`,
+  );
+  if (!replyEl) throw new Error("expected rendered reply row");
+  replyEl.getBoundingClientRect = () =>
+    new DOMRect(0, -h.element.scrollTop, 500, 4000);
+  h.scroll(3400);
+  fireEvent.wheel(h.element, { deltaY: 120 });
+  expect(h.view.loadBack).toHaveBeenCalledOnce();
+  h.snapshot.status = "loading";
+  h.render();
+  if (scrollWhileLoading) {
+    h.scroll(3000);
+    h.scroll(3400);
+  }
+  h.snapshot.status = "ready";
+  if (reachesLatest) h.snapshot.canLoadBack = false;
+  h.render();
+  h.resize(4600);
+  h.snapshot.replies = [
+    ...h.snapshot.replies,
+    {
+      ...row,
+      id: "4".repeat(64),
+      content: "Live arrival",
+      threadRootId: row.id,
+      replyParentId: row.id,
+    },
+  ];
+  h.render();
+  expect(h.element.scrollTop).toBe(expectedScrollTop);
+});

@@ -1784,8 +1784,9 @@ function ThreadMessages({
           // follow it again.
           if (!anchor.following)
             follow.current =
+              !detached &&
               element.scrollHeight - element.clientHeight - element.scrollTop <
-              1;
+                1;
           olderAnchor.current = undefined;
         }
       }
@@ -2450,6 +2451,7 @@ function ThreadMessages({
     if (
       filled.current !== messageId &&
       !revealSelected &&
+      !detached &&
       !snapshot.seeking &&
       !olderAnchor.current &&
       snapshot.direction === "older" &&
@@ -2556,6 +2558,7 @@ function ThreadMessages({
               // the latest one, however short the loaded history leaves them
               // of it, until they scroll all the way back to it.
               if (
+                !detached &&
                 olderAnchor.current &&
                 element.scrollHeight -
                   element.clientHeight -
