@@ -80,11 +80,8 @@ export function ComposerAccessories({
       ))}
     </>
   );
-  return className ? (
-    <div className={className}>{accessories}</div>
-  ) : (
-    accessories
-  );
+  if (className) return <div className={className}>{accessories}</div>;
+  return accessories;
 }
 const OwnedAccessory = memo(function OwnedAccessory({
   entry,
