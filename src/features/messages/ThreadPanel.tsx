@@ -2317,7 +2317,7 @@ function ThreadMessages({
     }
     positioned.current = true;
     follow.current = true;
-    if (snapshot.anchored) void view.refresh();
+    if (snapshot.anchored) void view.refreshLatest?.();
     jumpingToLatest.current = true;
     element.focus({ preventScroll: true });
     setShowJumpToLatest(false);
