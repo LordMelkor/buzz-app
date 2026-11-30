@@ -75,6 +75,7 @@ for (const markedRead of [false, true]) {
       )
       .toEqual({ through: previous.created_at, previous: false, target: true });
 
+    const openingStart = app.report.queries.length;
     await clickRow(
       page,
       page
@@ -106,15 +107,30 @@ for (const markedRead of [false, true]) {
       .toBe("");
     const row = (id) => reader.locator(`ol [data-message-id="${id}"]`);
     const expected = [previous.id, target.id, next.id];
-    const ordinary = await readReplies(page, [previous, target, next], false);
-    expect(ordinary).toEqual(expect.arrayContaining(expected));
-    const warmIds = markedRead
-      ? await readReplies(page, replies.slice(24, 36), true)
-      : ordinary;
-    expect(warmIds).toEqual(expect.arrayContaining(expected));
 
     await row(replies.at(-1).id).scrollIntoViewIfNeeded();
     await settle(page, reader);
+    const openingReads = app.report.queries
+      .slice(openingStart)
+      .map(({ filter }) => filter)
+      .filter(
+        (filter) =>
+          filter.ids?.includes(root.id) ||
+          (filter.thread_window && filter["#e"]?.includes(root.id)),
+      );
+    expect(
+      openingReads.map(({ limit, until, before_id }) => [
+        limit,
+        until,
+        before_id,
+      ]),
+    ).toEqual([
+      [1, undefined, undefined],
+      [10, undefined, undefined],
+      [50, replies[130].created_at, replies[130].id],
+      [50, replies[80].created_at, replies[80].id],
+    ]);
+    if (markedRead) await readMarkedReplies(page, replies.slice(24, 36));
     await expect(row(target.id)).not.toBeInViewport();
     await page
       .getByRole("button", { name: "Search Buzz", exact: true })
@@ -158,16 +174,18 @@ for (const markedRead of [false, true]) {
   });
 }
 
-function readReplies(page, replies, nativeRangeOnly) {
-  return page.evaluate(
-    ({ channel, ids, nativeRangeOnly }) =>
+async function readMarkedReplies(page, replies) {
+  const ids = replies.map(({ id }) => id);
+  const read = await page.evaluate(
+    ({ channel, ids }) =>
       window.fixtureRelay
         .snapshot()
         .session.read(
           [{ kinds: [9], "#h": [channel], ids, limit: ids.length }],
-          { nativeRangeOnly },
+          { nativeRangeOnly: true },
         )
         .then((rows) => rows.map(({ id }) => id)),
-    { channel, ids: replies.map(({ id }) => id), nativeRangeOnly },
+    { channel, ids },
   );
+  expect(read).toEqual(expect.arrayContaining(ids));
 }
