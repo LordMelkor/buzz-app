@@ -259,6 +259,7 @@ if (readerOrder)
   window.fixtureReaderOrder = {
     rootId: roots[0].id,
     ids: replies.map(({ id }) => id),
+    direction: "ascending",
   };
 const events = customReplyCount
   ? [...roots, ...replies]

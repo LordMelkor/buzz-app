@@ -1338,6 +1338,62 @@ it("reads a read view to the end for a parent the relay does not hold, once", as
   view.dispose();
 });
 
+it("reaches an admitted parent through native paging on reopen", async () => {
+  const parent = filler(0);
+  const child = nested("child", 100, parent.id);
+  const rows = [
+    parent,
+    ...Array.from({ length: 12 }, (_, n) => filler(n + 1)),
+    child,
+  ];
+  const serve = serving(rows);
+  const deferred = () => {
+    let resolve = () => {};
+    const promise = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    return { promise, resolve };
+  };
+  const continued = deferred();
+  const release = deferred();
+  const h = await setup(async (filter) => {
+    if (filter.ids?.includes(parent.id)) return [parent];
+    if (filter.thread_window && filter.until !== undefined) {
+      continued.resolve();
+      await release.promise;
+    }
+    return serve(filter);
+  });
+  await h.view.refresh();
+  await h.session.read([{ ids: [parent.id], "#h": [channel], limit: 1 }]);
+  h.view.dispose();
+
+  const view = h.session.thread(channel, root.id, { reading: true });
+  const reached = deferred();
+  const unsubscribe = view.subscribe(() => {
+    if (view.snapshot().replies.some((row) => row.id === parent.id))
+      reached.resolve();
+  });
+  const before = h.requests.length;
+  try {
+    await view.refresh();
+    expect(view.snapshot().loaded?.map((row) => row.id)).toContain(parent.id);
+    expect(view.snapshot().replies.map((row) => row.id)).not.toContain(
+      parent.id,
+    );
+    expect(view.snapshot().seeking).toBe(true);
+    await continued.promise;
+    release.resolve();
+    await reached.promise;
+    expect(view.snapshot().seeking).toBeUndefined();
+    expect(windows(h.requests.slice(before))).toEqual([10, 50]);
+  } finally {
+    release.resolve();
+    unsubscribe();
+    view.dispose();
+  }
+});
+
 it("reads a read view back for a live reply to a parent outside its loaded pages", async () => {
   const parent = filler(0);
   const rows = [parent, ...Array.from({ length: 12 }, (_, n) => filler(n + 1))];

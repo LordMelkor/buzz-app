@@ -802,11 +802,11 @@ export const test = base.extend({
     // conversation lookup return them, but channel unread evidence never does.
     const displacedReplies = new Map();
     if (threadUnread) {
-      const history = histories.get("primary/alpha");
+      const history = histories.get(`primary/${channels[0]}`);
       for (const [index, event] of history.slice(-2).entries()) {
         const root = sign(
           9,
-          [["h", "alpha"]],
+          [["h", channels[0]]],
           `Thread root ${index}`,
           // The viewer owns the first thread, so its direct replies are the
           // viewer's conversation. The second is a peer thread: it counts only
@@ -820,7 +820,7 @@ export const test = base.extend({
           sign(
             9,
             [
-              ["h", "alpha"],
+              ["h", channels[0]],
               ["e", root.id.toUpperCase(), "", "reply"],
               ...(threadUnreadMentions && index === 1 ? [["p", viewer]] : []),
             ],
@@ -834,7 +834,7 @@ export const test = base.extend({
             sign(
               9,
               [
-                ["h", "alpha"],
+                ["h", channels[0]],
                 ["e", root.id.toUpperCase(), "", "reply"],
               ],
               "Viewer reply",
@@ -847,7 +847,7 @@ export const test = base.extend({
           sign(
             39005,
             [
-              ["h", "alpha"],
+              ["h", channels[0]],
               ["e", root.id],
               ["d", root.id],
             ],
@@ -860,12 +860,12 @@ export const test = base.extend({
       }
     }
     if (threadUnread) {
-      const history = histories.get("primary/alpha");
+      const history = histories.get(`primary/${channels[0]}`);
       const root = history.at(-2);
       const broadcast = sign(
         9,
         [
-          ["h", "alpha"],
+          ["h", channels[0]],
           ["e", root.id.toUpperCase(), "", "reply"],
           ["broadcast", "1"],
         ],
@@ -880,7 +880,7 @@ export const test = base.extend({
         sign(
           9,
           [
-            ["h", "alpha"],
+            ["h", channels[0]],
             ["e", root.id.toUpperCase(), "", "root"],
             ["e", broadcast.id.toUpperCase(), "", "reply"],
             // Nested under the peer's reply, so only the mention makes it count.
@@ -895,7 +895,7 @@ export const test = base.extend({
         sign(
           39005,
           [
-            ["h", "alpha"],
+            ["h", channels[0]],
             ["e", broadcast.id],
             ["d", broadcast.id],
           ],
@@ -907,13 +907,13 @@ export const test = base.extend({
       );
     }
     if (threadUnread && threadUnreadNewerRows) {
-      const history = histories.get("primary/alpha");
+      const history = histories.get(`primary/${channels[0]}`);
       const after = Math.max(...history.map((event) => event.created_at)) + 20;
       history.push(
         ...Array.from({ length: threadUnreadNewerRows }, (_, index) =>
           sign(
             9,
-            [["h", "alpha"]],
+            [["h", channels[0]]],
             `Newer alpha message ${index}`,
             userKey,
             after + index,

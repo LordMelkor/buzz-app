@@ -60,6 +60,7 @@ test("keeps the nearest surviving reply above the reading position when it becom
           "Expected a surviving reply above center and inside the viewport",
         );
       request.ids = ids;
+      request.direction = "descending";
       button.click();
       return {
         id: held.id,

@@ -20,6 +20,11 @@ import { foldMessages } from "./fold";
 import { compareMessages, MessageClock } from "./message-order";
 import { shareMessageRows } from "./row-identity";
 import { RESUME_READ_AGE } from "./live";
+import {
+  afterUpperBound,
+  readThreadAnchor,
+  threadCursorFields,
+} from "./thread-anchor";
 
 const AUX = new Set([5, 7, 9005, 40003, 39005, 39006]);
 const PAGE_SIZE = 50;
@@ -57,6 +62,7 @@ export type ThreadSnapshot = Readonly<{
   root: ChannelMessage | undefined;
   replies: readonly ChannelMessage[];
   loaded?: readonly ChannelMessage[];
+  anchored?: boolean;
   error: string | undefined;
   /** Continuation is possible, not a claim about total thread size or exhaustion. */
   canLoadMore: boolean;
@@ -128,6 +134,8 @@ export type ThreadView = {
   loadMore(through?: () => number): Promise<void>;
   /** Change exact selection only when verified ancestry belongs to this thread. */
   retarget(messageId: string, signal: AbortSignal): Promise<ThreadRetarget>;
+  placeAtReply?(id: string, signal: AbortSignal): Promise<boolean>;
+  loadNewer?(): Promise<void>;
   dispose(): void;
 };
 /** Why an exact read can't show its target: this channel holds no such message
@@ -253,6 +261,11 @@ export function createThreadView({
   let cursor: ThreadCursor | undefined;
   let pages = 0;
   let nativeRange: ThreadRange;
+  let anchorUpper: ThreadCursor | undefined;
+  let placedSelection: number | undefined;
+  const inNativeRange = (seconds: number, id: string) =>
+    withinThreadRange(nativeRange, seconds, id) &&
+    (!anchorUpper || afterUpperBound({ created_at: seconds, id }, anchorUpper));
   const isReply = (event: RelayEvent) =>
     !AUX.has(event.kind) &&
     event.id !== rootId &&
@@ -266,8 +279,7 @@ export function createThreadView({
         .filter(
           (event) =>
             isReply(event) &&
-            (mode === "legacy" ||
-              withinThreadRange(nativeRange, event.created_at, event.id)) &&
+            (mode === "legacy" || inNativeRange(event.created_at, event.id)) &&
             event.id !== subthreadId &&
             !(exact && event.id === messageId),
         )
@@ -373,7 +385,7 @@ export function createThreadView({
   }
   /** A fold that changed nothing keeps the snapshot and notifies no one. */
   function emit(next: ThreadSnapshot) {
-    // A parent retained but not shown, as a deleted one is, is not coming.
+    // A retained parent needs paging only if it survives the fold below the range.
     const known = new Set(next.replies.map((row) => row.id));
     const seeking =
       seek !== null &&
@@ -385,7 +397,15 @@ export function createThreadView({
           row.replyParentId &&
           row.replyParentId !== rootId &&
           !known.has(row.replyParentId) &&
-          !remoteIds.has(row.replyParentId),
+          (!remoteIds.has(row.replyParentId) ||
+            (mode === "older" &&
+              !subthreadId &&
+              nativeRange !== undefined &&
+              next.loaded?.some(
+                (parent) =>
+                  parent.id === row.replyParentId &&
+                  !withinThreadRange(nativeRange, parent.createdAt, parent.id),
+              ))),
       );
     next = {
       ...next,
@@ -522,10 +542,10 @@ export function createThreadView({
     if (mode !== "legacy" && !subthreadId) {
       nextReplies = nextReplies.filter(
         (row) =>
-          withinThreadRange(nativeRange, row.createdAt, row.id) ||
-          row.id === target?.id ||
-          row.id === selectedReply ||
-          deliveries.has(row.id),
+          inNativeRange(row.createdAt, row.id) ||
+          (placedSelection !== selectionRevision &&
+            (row.id === target?.id || row.id === selectedReply)) ||
+          (!anchorUpper && deliveries.has(row.id)),
       );
     }
     let nextRoot = !rootUnavailable
@@ -553,6 +573,7 @@ export function createThreadView({
       root: nextRoot,
       replies,
       loaded,
+      anchored: anchorUpper !== undefined,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
     });
@@ -570,6 +591,8 @@ export function createThreadView({
       cursor = undefined;
       pages = 0;
       nativeRange = undefined;
+      anchorUpper = undefined;
+      placedSelection = undefined;
       again = false;
       older = false;
       failed = undefined;
@@ -673,6 +696,8 @@ export function createThreadView({
       cursor = undefined;
       pages = 0;
       nativeRange = undefined;
+      anchorUpper = undefined;
+      placedSelection = undefined;
       held = undefined;
     } else remote = visible(remote);
     remoteIds = new Set(remote.map((event) => event.id));
@@ -859,6 +884,113 @@ export function createThreadView({
     }
   }
 
+  async function placeAtReply(id: string, signal: AbortSignal) {
+    const target = remote.find(
+      (event) =>
+        event.id === id &&
+        isReply(event) &&
+        STRICT_WINDOW_KINDS.includes(event.kind),
+    );
+    if (!target || signal.aborted) return false;
+    const index = snapshot.replies.findIndex((row) => row.id === id);
+    if (
+      index >= 0 &&
+      inNativeRange(target.created_at, id) &&
+      (index > 0 || nativeRange === null) &&
+      (index < snapshot.replies.length - 1 || !anchorUpper)
+    )
+      return true;
+    return readAndPlace(target, signal);
+  }
+
+  function commitPlacement(
+    landing: Awaited<ReturnType<typeof readThreadAnchor>>,
+    extending: boolean,
+  ) {
+    anchorUpper = landing.upper;
+    if (extending) {
+      publish();
+      return;
+    }
+    controller?.abort();
+    controller = undefined;
+    staged = [];
+    older = again = false;
+    failed = undefined;
+    placedSelection = selectionRevision;
+    nativeRange = landing.lower;
+    cursor = landing.lower ?? undefined;
+    pages = landing.pages;
+    shown = undefined;
+    publish({
+      status: "ready",
+      error: undefined,
+      readKind: undefined,
+      direction: "older",
+      canLoadMore: !!cursor,
+      limited: false,
+    });
+    advance();
+  }
+
+  async function readAndPlace(target: ThreadCursor, signal?: AbortSignal) {
+    if (
+      disposed ||
+      signal?.aborted ||
+      !canAccess() ||
+      !rootId ||
+      mode !== "older" ||
+      subthreadId
+    )
+      return false;
+    const extending = signal === undefined;
+    if (extending && selectionController) return false;
+    selectionController?.abort();
+    selectionStaged = [];
+    const owned = new AbortController();
+    const requestSignal = signal
+      ? AbortSignal.any([signal, owned.signal])
+      : owned.signal;
+    selectionController = owned;
+    const active = () =>
+      !disposed &&
+      !requestSignal.aborted &&
+      selectionController === owned &&
+      (!extending || anchorUpper === target) &&
+      canAccess();
+    try {
+      const landing = await readThreadAnchor(
+        targetReader,
+        {
+          kinds: STRICT_WINDOW_KINDS,
+          "#h": [channelId],
+          "#e": [rootId],
+          depth_limit: 100,
+          limit: PAGE_SIZE,
+        },
+        target,
+        isReply,
+        requestSignal,
+        !extending,
+      );
+      if (!active()) return false;
+      const admitted = related(acceptTarget(landing.events));
+      if (!active()) return false;
+      if (
+        (!extending && !admitted.some((event) => event.id === target.id)) ||
+        !retain(union(remote, admitted))
+      )
+        return false;
+      commitPlacement(landing, extending);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      owned.abort();
+      if (selectionController === owned) selectionController = undefined;
+    }
+  }
+
   /** Demand for an older page. It waits out a quiet failure, whose retry is
    * session recovery's. */
   async function more(through?: () => number) {
@@ -906,7 +1038,8 @@ export function createThreadView({
     if (established) dropped = false;
     const active = () =>
       !disposed && !owned.signal.aborted && controller === owned;
-    const targetPages = replace ? Math.max(1, pages) : 1;
+    const fromAnchor = replace && anchorUpper !== undefined;
+    const targetPages = replace && !fromAnchor ? Math.max(1, pages) : 1;
     let nextCursor = replace ? undefined : cursor;
     let nextPages = replace ? 0 : pages;
     let reachedRange: ThreadRange;
@@ -1032,6 +1165,8 @@ export function createThreadView({
           cursor = undefined;
           pages = 0;
           nativeRange = undefined;
+          anchorUpper = undefined;
+          placedSelection = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1040,7 +1175,8 @@ export function createThreadView({
       // A strict refresh re-reads from the newest end. Live replay covers
       // minutes, not a long disconnect, so keep paging until a reply kept
       // across the drop is reached.
-      const kept = replace ? (held ?? unverified()) : new Set<string>();
+      const kept =
+        replace && !fromAnchor ? (held ?? unverified()) : new Set<string>();
       let reached = !kept.size;
       let more = false;
       // Where the loop passed the range the reader had, so a fill that never
@@ -1093,12 +1229,7 @@ export function createThreadView({
               rootFilter,
               {
                 ...filter,
-                ...(nextCursor
-                  ? {
-                      thread_cursor: nextCursor.created_at,
-                      thread_cursor_id: nextCursor.id,
-                    }
-                  : {}),
+                ...(nextCursor && threadCursorFields(nextCursor)),
               },
             ],
             { signal: owned.signal },
@@ -1121,6 +1252,8 @@ export function createThreadView({
           cursor = undefined;
           pages = 0;
           nativeRange = undefined;
+          anchorUpper = undefined;
+          placedSelection = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1186,9 +1319,13 @@ export function createThreadView({
       rootUnavailable = false;
       cursor = nextCursor;
       pages = nextPages;
+      if (replace) {
+        anchorUpper = undefined;
+        placedSelection = undefined;
+      }
       if (reachedRange !== undefined)
         nativeRange = extendThreadRange(
-          unreached ? undefined : nativeRange,
+          unreached || fromAnchor ? undefined : nativeRange,
           reachedRange,
         );
       if (replace) readAt = startedAt;
@@ -1286,7 +1423,8 @@ export function createThreadView({
      * rows are still resumed, or a retarget selected a reply, which can sit
      * outside the root's window. A retarget only to the root keeps its rows. */
     resume(): ThreadResume | "keep" | undefined {
-      if (controller || shown || selectedReply || failed) return "keep";
+      if (controller || shown || selectedReply || anchorUpper || failed)
+        return "keep";
       const { status, root, replies, direction, canLoadMore, limited } =
         snapshot;
       if (
@@ -1375,7 +1513,12 @@ export function createThreadView({
         };
       },
       retarget,
+      placeAtReply,
+      async loadNewer() {
+        if (anchorUpper) await readAndPlace(anchorUpper);
+      },
       refresh(selection?: Parameters<ThreadView["refresh"]>[0]) {
+        if (anchorUpper) selectionController?.abort();
         if (subthreadId && !branchOpening) {
           branchOpening = selection ?? { messageId };
           messageId = branchOpening.messageId;

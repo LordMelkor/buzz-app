@@ -28,7 +28,7 @@ import { replyTree } from "./reply-tree";
 import { arrange } from "./thread-arrangement";
 import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import type { Contribution } from "../../plugins/contributions";
-import type { ComposerAccessory } from "../conversation/contracts";
+import type { ComposerAccessory, ReaderList } from "../conversation/contracts";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -734,15 +734,16 @@ function ThreadMessages({
     registry?.snapshot ?? noAccessories,
     registry?.snapshot ?? noAccessories,
   );
-  const [arrangement, setArrangement] = useState<{
-    owner: Contribution<ComposerAccessory>;
-    view: ThreadView;
-    root: string;
-    ids: readonly string[];
-    selection: string;
-    request: AbortSignal | undefined;
-    inlineRequest: typeof revealRequest;
-  }>();
+  const [arrangement, setArrangement] = useState<
+    ReaderList & {
+      owner: Contribution<ComposerAccessory>;
+      view: ThreadView;
+      root: string;
+      selection: string;
+      request: AbortSignal | undefined;
+      inlineRequest: typeof revealRequest;
+    }
+  >();
   const [ownReplies, setOwnReplies] = useState<{
     view: ThreadView;
     ids: ReadonlySet<string>;
@@ -761,15 +762,9 @@ function ThreadMessages({
     messageId !== arrangement.root &&
     !listed?.has(messageId);
   const ordered =
-    arrangement?.view === view &&
-    arrangement.root === snapshot.root?.id &&
-    accessories.includes(arrangement.owner) &&
-    !omittedTarget
+    arrangement?.view === view && arrangement.root === snapshot.root?.id
       ? arrangement
       : undefined;
-  useLayoutEffect(() => {
-    if (arrangement && !ordered) setArrangement(undefined);
-  }, [arrangement, ordered]);
   const loaded = snapshot.loaded ?? snapshot.replies;
   const own = ownReplies?.view === view ? ownReplies.ids : noOwnReplies;
   const rankedOwn =
@@ -777,7 +772,7 @@ function ThreadMessages({
       ? ownReplies.ranked
       : noOwnReplies;
   const projection = useMemo(
-    () => (ordered ? arrange(loaded, ordered.ids, own, rankedOwn) : undefined),
+    () => (ordered ? arrange(loaded, ordered, own, rankedOwn) : undefined),
     [loaded, ordered, own, rankedOwn],
   );
   const displayReplies = projection?.replies ?? snapshot.replies;
@@ -792,6 +787,7 @@ function ThreadMessages({
       (row) => row.dataset.messageId === latestShownId,
     );
   const latestInView = (element: HTMLElement) => {
+    if (snapshot.anchored && !ordered) return false;
     if (!ordered)
       return (
         element.scrollHeight - element.clientHeight - element.scrollTop < 80
@@ -2118,6 +2114,7 @@ function ThreadMessages({
     }
     positioned.current = true;
     follow.current = true;
+    if (snapshot.anchored) void view.refresh();
     jumpingToLatest.current = true;
     element.focus({ preventScroll: true });
     setShowJumpToLatest(false);
@@ -2513,6 +2510,18 @@ function ThreadMessages({
     captureOlderAnchor(element);
     void view.loadMore();
   };
+  const loadNewer = (element: HTMLElement) => {
+    if (
+      ordered ||
+      !snapshot.anchored ||
+      !olderDemand.current ||
+      element.scrollHeight - element.clientHeight - element.scrollTop > 80
+    )
+      return;
+    olderDemand.current = false;
+    captureOlderAnchor(element);
+    void view.loadNewer?.();
+  };
   const selectionNotice =
     selectionFailure && !snapshot.error ? selectionFailure : undefined;
   const showOlderPageStatus =
@@ -2607,30 +2616,94 @@ function ThreadMessages({
       void view.loadMore();
     } else void view.refresh();
   };
+  const restoring = useRef<AbortController>(undefined);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new view or visit cancels the old placement.
+  useLayoutEffect(
+    () => () => {
+      restoring.current?.abort();
+      restoring.current = undefined;
+    },
+    [view, messageId, navigation?.signal, revealRequest],
+  );
+  const restoreNative = (id: string | undefined, offset?: number) => {
+    if (!ordered || restoring.current) return;
+    if (!id || !view.placeAtReply || snapshot.direction !== "older") {
+      setArrangement(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    restoring.current = controller;
+    void view.placeAtReply(id, controller.signal).then((ready) => {
+      if (restoring.current !== controller) return;
+      restoring.current = undefined;
+      if (ready && !omittedTarget) {
+        const current = view.snapshot();
+        const native = replyTree(current.replies, current.root?.id);
+        const ancestors = native.ancestors(id);
+        setExpanded((expanded) => new Set([...expanded, ...ancestors]));
+        const folded = foldedGroupOf(native, id);
+        if (folded)
+          setExpandedActivity((expanded) => new Set([...expanded, ...folded]));
+        targetAnchor.current = undefined;
+        follow.current = false;
+        const top =
+          (scroller.current?.getBoundingClientRect().top ?? 0) + (offset ?? 0);
+        olderAnchor.current = { id, top, ancestors, following: false };
+      }
+      if (
+        ready ||
+        omittedTarget ||
+        !registry?.snapshot().includes(ordered.owner)
+      )
+        setArrangement((current) =>
+          current === ordered ? undefined : current,
+        );
+    });
+  };
+  useLayoutEffect(() => {
+    if (!arrangement) return;
+    if (!ordered) {
+      setArrangement(undefined);
+      return;
+    }
+    if (omittedTarget) {
+      restoreNative(messageId);
+      return;
+    }
+    if (accessories.includes(ordered.owner)) return;
+    const saved = resizePosition.current?.anchor;
+    const id = saved?.element.dataset.messageId;
+    restoreNative(
+      ordered.ids.includes(id ?? "") ? id : ordered.ids[0],
+      ordered.ids.includes(id ?? "") ? saved?.top : undefined,
+    );
+  });
   const setReaderArrangement = (
     owner: object,
-    ids: readonly string[] | null,
+    list: ReaderList | null,
     options?: { hold?: string },
   ) => {
+    const ids = list?.ids;
     const entry = registry?.snapshot().find((candidate) => candidate === owner);
     const element = scroller.current;
     if (
       !entry ||
       !element ||
       !rootId ||
-      (ids === null && ordered?.owner !== entry)
+      (!list && ordered?.owner !== entry) ||
+      (list && !["ascending", "descending", "ranked"].includes(list.direction))
     )
       return false;
     // A pending exact visit owns the list until the selected row is placed.
     if (
-      ids !== null &&
+      ids &&
       revealSignal &&
       revealed.current !== revealSignal &&
       messageId !== rootId &&
       !ids.includes(messageId)
     )
       return false;
-    const kept = new Set(ids ?? snapshot.replies.map((reply) => reply.id));
+    const kept = new Set(ids ?? displayReplies.map((reply) => reply.id));
     const rows = [
       ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
     ];
@@ -2654,6 +2727,12 @@ function ThreadMessages({
       : (rows.slice(index).find(survives) ??
         rows.slice(0, index).reverse().find(survives));
     const id = options?.hold ?? row?.dataset.messageId;
+    if (!list) {
+      restoreNative(id, row ? contentTop(row) - top : undefined);
+      return true;
+    }
+    restoring.current?.abort();
+    restoring.current = undefined;
     targetAnchor.current = undefined;
     lineTop.current = undefined;
     follow.current = false;
@@ -2665,19 +2744,16 @@ function ThreadMessages({
           following: false,
         }
       : undefined;
-    setArrangement(
-      ids === null
-        ? undefined
-        : {
-            owner: entry,
-            view,
-            root: rootId,
-            ids: [...kept],
-            selection: messageId,
-            request: navigation?.signal,
-            inlineRequest: revealRequest,
-          },
-    );
+    setArrangement({
+      owner: entry,
+      view,
+      root: rootId,
+      ids: [...kept],
+      direction: list.direction,
+      selection: messageId,
+      request: navigation?.signal,
+      inlineRequest: revealRequest,
+    });
     return true;
   };
   return (
@@ -2696,7 +2772,7 @@ function ThreadMessages({
         // Projected branches and replies with unavailable roots only mark visible rows.
         // For a full thread, use display order to break same-second ties.
         latestMessageId={
-          snapshot.root && !subthreadId && !ordered
+          snapshot.root && !subthreadId && !ordered && !snapshot.anchored
             ? snapshot.replies.reduce<ChannelMessage | undefined>(
                 (latest, row) =>
                   !latest || compareMessages(row, latest) > 0 ? row : latest,
@@ -2789,14 +2865,17 @@ function ThreadMessages({
             }
             setShowJumpToLatest(!latest);
             if (latest) setNewMessageCount(0);
+            loadNewer(element);
             loadOlder();
           }}
           onWheel={(event) => {
             keepReadingPosition();
             if (event.deltaY < 0) loadOlder();
+            else if (event.deltaY > 0) loadNewer(event.currentTarget);
           }}
-          onTouchMove={() => {
+          onTouchMove={(event) => {
             keepReadingPosition();
+            loadNewer(event.currentTarget);
             loadOlder();
           }}
           onPointerDown={keepReadingPosition}
@@ -2820,6 +2899,7 @@ function ThreadMessages({
                 (event.key === " " && event.shiftKey)
               )
                 loadOlder();
+              else loadNewer(event.currentTarget);
             }
           }}
           tabIndex={0}

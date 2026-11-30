@@ -40,7 +40,7 @@ test("accepts a pointer click on the inline reader slot", async ({
     (request) => {
       window.fixtureReaderOrder = request;
     },
-    { rootId: root.id, ids: [second.id, first.id] },
+    { rootId: root.id, ids: [second.id, first.id], direction: "descending" },
   );
 
   await clickRow(

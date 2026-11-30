@@ -17,7 +17,7 @@ test.use({
 async function orderedThread(page, root, ids, first = ids[0]) {
   await page.evaluate(
     ({ rootId, ids }) => {
-      window.fixtureReaderOrder = { rootId, ids };
+      window.fixtureReaderOrder = { rootId, ids, direction: "descending" };
     },
     { rootId: root.id, ids },
   );
