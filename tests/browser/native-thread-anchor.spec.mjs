@@ -21,12 +21,13 @@ test.use({
   video: "on",
 });
 
-async function signedPage(app, root, reply) {
+async function signedPage(app, root, reply, cursor) {
   const pending = () =>
     app.pending.find(
       ({ filter, events }) =>
         filter.thread_window &&
         filter["#e"]?.[0] === root.id &&
+        (!cursor || filter.before_id === cursor.id) &&
         events.some(({ id }) => id === reply.id),
     );
   await expect.poll(() => Boolean(pending())).toBe(true);
@@ -171,11 +172,57 @@ async function jumpToLatest({ reader, row, replies }) {
   await expect(row(replies.at(-1))).toBeInViewport();
 }
 
+async function scrollToNewer(reader) {
+  await reader.hover();
+  await reader.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await reader.page().mouse.wheel(0, 100);
+}
+
 function recordPositions(testInfo, before, pending, settled) {
   return testInfo.attach("positions", {
     body: JSON.stringify({ before, pending, settled }),
     contentType: "application/json",
   });
+}
+
+async function readToOldest({ root, replies, reader, row }, app) {
+  const page = reader.page();
+  (await signedPage(app, root, replies[129], replies[130])).release();
+  await expect(row(replies[80])).toBeAttached();
+  await settle(page, reader);
+
+  const events = [];
+  for (const index of [80, 30]) {
+    await reader.hover();
+    await reader.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await page.mouse.wheel(0, -100);
+    const older = await signedPage(
+      app,
+      root,
+      replies[index - 1],
+      replies[index],
+    );
+    expect(older.filter.limit).toBe(50);
+    events.push(...older.events);
+    older.release();
+    await expect(row(replies[index - 1])).toBeAttached();
+    await settle(page, reader);
+  }
+
+  const broadcast = events.find(({ content }) => content === "Broadcast reply");
+  const unread = events.find(({ content }) => content === "Unread reply 0");
+  const listed = await reader
+    .locator("ol [data-message-id]")
+    .evaluateAll((rows) => rows.map((row) => row.dataset.messageId));
+  expect(listed).toEqual(
+    [broadcast, ...replies.slice(0, 8), unread, ...replies.slice(8)].map(
+      ({ id }) => id,
+    ),
+  );
 }
 
 async function clearFilter({ page, app }, testInfo, openingSettled) {
@@ -206,27 +253,65 @@ async function clearFilter({ page, app }, testInfo, openingSettled) {
 
   const next = replies[60];
   await expect(row(next)).toHaveCount(0);
-  await reader.hover();
-  await reader.evaluate((element) => {
-    element.scrollTop = element.scrollHeight;
-  });
-  await page.mouse.wheel(0, 100);
+  await scrollToNewer(reader);
   (await signedPage(app, root, next)).release();
   await expect(row(next)).toBeVisible();
   await expect(row(target)).toBeVisible();
+  return thread;
+}
+
+async function jumpAfterClear(thread) {
+  const { row, replies } = thread;
+  const next = replies[60];
   await jumpToLatest(thread);
   await expect(row(next)).toHaveCount(0);
 }
 
-test("filter clear restores native neighbors while the opening pages older", ({
-  page,
-  app,
-}, testInfo) => clearFilter({ page, app }, testInfo, false));
+test.describe("filter clear", () => {
+  test.use({ fixedKeys: true });
 
-test("filter clear restores native neighbors after the opening settles", ({
-  page,
-  app,
-}, testInfo) => clearFilter({ page, app }, testInfo, true));
+  test("restores native neighbors while the opening pages older", async ({
+    page,
+    app,
+  }, testInfo) => {
+    const thread = await clearFilter({ page, app }, testInfo, false);
+    await jumpAfterClear(thread);
+    await test.step("scroll to the oldest reply after Jump to latest", () =>
+      readToOldest(thread, app));
+  });
+
+  test("restores native neighbors after the opening settles", async ({
+    page,
+    app,
+  }, testInfo) => {
+    const thread = await clearFilter({ page, app }, testInfo, true);
+    await jumpAfterClear(thread);
+  });
+
+  test("keeps the jump label while paging to newest after a settled clear", async ({
+    page,
+    app,
+  }, testInfo) => {
+    const { root, replies, reader, row } = await clearFilter(
+      { page, app },
+      testInfo,
+      true,
+    );
+    await test.step("page newer to the end without clicking Jump to latest", async () => {
+      for (const index of [86, 112]) {
+        await scrollToNewer(reader);
+        (await signedPage(app, root, replies[index])).release();
+        await expect(row(replies[index])).toBeAttached();
+        await settle(page, reader);
+      }
+      await scrollToNewer(reader);
+      await expect(row(replies.at(-1))).toBeAttached();
+      await expect(
+        reader.getByRole("button", { name: "Jump to latest", exact: true }),
+      ).toBeVisible();
+    });
+  });
+});
 
 test("reconnecting a stale thread after a deep clear keeps the same reply in place", async ({
   page,
