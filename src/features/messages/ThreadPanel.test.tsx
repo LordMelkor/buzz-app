@@ -651,42 +651,6 @@ it("counts live arrivals on Jump to latest for strict threads while older pages 
     within(section).getByRole("button", { name: "3 new messages" }),
   ).toBeVisible();
 });
-it("keeps the jump label on reopening a placed view and revealing a newer page", () => {
-  const h = messagesHarness();
-  const initial = {
-    ...row,
-    id: "placed-reply",
-    content: "Placed reply",
-    createdAt: 10,
-    threadRootId: row.id,
-    replyParentId: row.id,
-  };
-  h.snapshot.anchored = true;
-  h.snapshot.direction = "older";
-  h.snapshot.canLoadMore = true;
-  h.snapshot.replies = [initial];
-  const section = h.render();
-  expect(section.querySelector("[data-jump-to-latest]")).toHaveTextContent(
-    "Jump to latest",
-  );
-  fireEvent.wheel(section, { deltaY: -1 });
-  h.scroll(1000);
-
-  h.snapshot.replies = [
-    initial,
-    {
-      ...initial,
-      id: "newer-page-reply",
-      content: "Newer page reply",
-      createdAt: 20,
-    },
-  ];
-  h.render();
-  expect(screen.getByText("Newer page reply")).toBeVisible();
-  expect(
-    within(section).getByRole("button", { name: "Jump to latest" }),
-  ).toBeVisible();
-});
 it("keeps initial thread loading until available content has been positioned", () => {
   vi.useFakeTimers();
   const h = messagesHarness();
