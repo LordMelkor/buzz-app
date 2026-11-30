@@ -4,10 +4,14 @@ import { assert, afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
 import { connectBrokerTransport } from "./transport";
 import type { ReadFilter, RelayEvent } from "./events";
-import type { LiveCallbacks } from "./live";
+import { RESUME_READ_AGE, type LiveCallbacks } from "./live";
 import { keypair, message, roster, signed } from "./testing";
 import { threadBinding, threadAuthority } from "./thread-window";
-import { createThreadView, type ThreadResume } from "./threads";
+import {
+  createThreadView,
+  type ThreadResume,
+  type ThreadSnapshot,
+} from "./threads";
 
 const channel = "00000000-0000-0000-0000-000000000000";
 const origin = "https://relay.example:8443";
@@ -69,6 +73,7 @@ async function setup(
   answer: (
     filter: ReadFilter,
   ) => readonly RelayEvent[] | Promise<readonly RelayEvent[]>,
+  now?: () => number,
 ) {
   const requests: ReadFilter[][] = [];
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
@@ -85,13 +90,16 @@ async function setup(
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
   let traffic!: LiveCallbacks;
-  const owner = createRelaySession({
-    ...transport,
-    subscribe(callbacks) {
-      traffic = callbacks;
-      return { update() {}, retry() {}, dispose() {} };
+  const owner = createRelaySession(
+    {
+      ...transport,
+      subscribe(callbacks) {
+        traffic = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
     },
-  });
+    now ? { now } : undefined,
+  );
   cleanup.push(owner.dispose);
   traffic.receive([root, roster(relay, channel, [viewer.pubkey])]);
   return {
@@ -1199,6 +1207,16 @@ const nested = (text: string, at: number, parent: string) =>
 /** A relay holding `rows`, served newest first in signed windows. */
 const serving = (rows: readonly RelayEvent[]) => (f: ReadFilter) => {
   if (f.ids) return [root];
+  const forward = f.thread_cursor;
+  if (forward !== undefined)
+    return [...rows]
+      .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+      .filter(
+        (row) =>
+          row.created_at > forward ||
+          (row.created_at === forward && row.id > (f.thread_cursor_id ?? "")),
+      )
+      .slice(0, f.limit);
   if (!f.thread_window) return [];
   const eligible = [...rows]
     .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
@@ -1222,6 +1240,144 @@ const serving = (rows: readonly RelayEvent[]) => (f: ReadFilter) => {
 };
 const windows = (requests: readonly ReadFilter[][]) =>
   requests.filter(([f]) => f?.thread_window).map(([f]) => f?.limit);
+
+it("reopens at the newest page after closing from a deep native placement", async () => {
+  const history = Array.from({ length: 140 }, (_, index) => at(index + 1));
+  const target = history[30];
+  assert.exists(target);
+  const latest = history.slice(130).map((reply) => reply.id);
+  let repairing = false;
+  let requested!: () => void;
+  let release!: () => void;
+  const request = new Promise<void>((resolve) => (requested = resolve));
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const serve = serving(history);
+  const h = await setup(async (filter) => {
+    if (filter.ids?.includes(target.id)) return [target];
+    if (repairing && filter.thread_window) {
+      requested();
+      await held;
+    }
+    return serve(filter);
+  });
+  const { view } = h;
+  const ids = (view: typeof h.view) =>
+    view.snapshot().replies.map((row) => row.id);
+
+  await view.refresh();
+  await h.session.read([
+    { kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 },
+  ]);
+  expect(ids(view)).toEqual(latest);
+  expect(
+    await view.placeAtReply?.(target.id, new AbortController().signal),
+  ).toBe(true);
+  expect(ids(view)).toContain(target.id);
+  expect(ids(view)).not.toContain(latest[9]);
+  view.dispose();
+
+  const reopened = h.session.thread(channel, root.id);
+  repairing = true;
+  const repair = reopened.refresh();
+  try {
+    await request;
+    expect(reopened.snapshot()).toMatchObject({
+      status: "ready",
+      root: { id: root.id },
+      direction: "older",
+      canLoadMore: true,
+    });
+    expect(ids(reopened)).toEqual(latest);
+  } finally {
+    release();
+    await repair;
+    reopened.dispose();
+  }
+});
+
+it("revalidates a stale anchored window across continuous replay", async () => {
+  const history = Array.from({ length: 140 }, (_, index) => at(index + 1));
+  const target = history[80];
+  const oldest = history[6];
+  const newest = history.at(-1);
+  assert.exists(target);
+  assert.exists(oldest);
+  assert.exists(newest);
+  const edit = signed(author, {
+    kind: 40003,
+    content: "Recovered edit",
+    created_at: 2000,
+    tags: [["e", oldest.id]],
+  });
+  let now = Date.now();
+  let reconnecting = false;
+  let request!: () => void;
+  let release!: () => void;
+  const requested = new Promise<void>((resolve) => (request = resolve));
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const serve = serving(history);
+  const h = await setup(
+    async (filter) => {
+      if (filter.ids?.includes(target.id)) return [target];
+      const rows = serve(filter);
+      if (!reconnecting || !filter.thread_window) return rows;
+      request();
+      await held;
+      return rows.some((row) => row.id === oldest.id) ? [...rows, edit] : rows;
+    },
+    () => now,
+  );
+  h.view.dispose();
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id);
+  await view.refresh();
+  await h.session.read([
+    { kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 },
+  ]);
+  expect(
+    await view.placeAtReply?.(target.id, new AbortController().signal),
+  ).toBe(true);
+  await view.loadMore();
+  const ids = () => view.snapshot().replies.map((row) => row.id);
+  const anchored = history.slice(6, 106).map((row) => row.id);
+  expect(ids()).toEqual(anchored);
+
+  const whenReplies = (
+    predicate: (replies: ThreadSnapshot["replies"]) => boolean,
+  ) =>
+    new Promise<void>((resolve) => {
+      const unsubscribe = view.subscribe(() => {
+        if (!predicate(view.snapshot().replies)) return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  const settled = whenReplies((rows) =>
+    rows.some((row) => row.content === edit.content || row.id === newest.id),
+  );
+  now += RESUME_READ_AGE + 1;
+  reconnecting = true;
+  h.traffic.state({ status: "retrying", routes: [] });
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel, undefined, [channel]);
+  try {
+    await requested;
+    expect(ids()).toEqual(anchored);
+  } finally {
+    release();
+  }
+  await settled;
+  expect(ids()).toEqual(anchored);
+  expect(view.snapshot().replies[0]?.content).toBe(edit.content);
+  const older = whenReplies((rows) => rows[0]?.id === history[0]?.id);
+  await view.loadMore();
+  await older;
+  expect(ids()).toEqual(history.slice(0, 106).map((row) => row.id));
+  await view.refresh();
+  expect(ids()).toEqual(history.slice(130).map((row) => row.id));
+  view.dispose();
+});
 
 it("keeps an unselected Search hit out of native history until paging reaches it", async () => {
   const hitAuthor = keypair();

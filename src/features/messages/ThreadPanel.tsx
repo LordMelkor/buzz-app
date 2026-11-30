@@ -955,15 +955,18 @@ function ThreadMessages({
         height: number;
         contentHeight: number;
         scrollTop: number;
+        viewportHeight: number;
+        paddingTop: number;
         anchor?: { element: HTMLElement; top: number };
         line?: number;
       }
     | undefined
   >(undefined);
+  const hasArrangement = !!ordered;
   const captureResizePosition = useCallback(() => {
     const element = scroller.current;
     if (!element || !positioned.current || !element.clientHeight) return;
-    const top = element.getBoundingClientRect().top;
+    const { top, height } = element.getBoundingClientRect();
     const row = [
       ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
     ].find((row) => row.getBoundingClientRect().bottom > top);
@@ -975,6 +978,10 @@ function ThreadMessages({
       height: element.clientHeight,
       contentHeight: element.scrollHeight,
       scrollTop: element.scrollTop,
+      viewportHeight: height,
+      paddingTop: hasArrangement
+        ? Number.parseFloat(getComputedStyle(element).paddingTop)
+        : 0,
       ...(row
         ? {
             anchor: {
@@ -985,7 +992,30 @@ function ThreadMessages({
         : {}),
       ...(line ? { line: line.getBoundingClientRect().top - top } : {}),
     };
-  }, []);
+  }, [hasArrangement]);
+  // Read the old viewport before positioning effects capture the new layout.
+  useLayoutEffect(() => {
+    if (!arrangement) return;
+    if (!ordered) {
+      setArrangement(undefined);
+      return;
+    }
+    if (omittedTarget) {
+      restoreNative(messageId);
+      return;
+    }
+    if (accessories.includes(ordered.owner)) return;
+    const element = scroller.current;
+    const position =
+      element &&
+      readerArrangementAnchor(
+        element,
+        new Set(displayReplies.map((reply) => reply.id)),
+        undefined,
+        resizePosition.current,
+      );
+    restoreNative(position?.id, position?.offset);
+  });
   const jumpingToLatest = useRef(false);
   const jumpTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -1038,6 +1068,7 @@ function ThreadMessages({
         top: number;
         ancestors: readonly string[];
         following: boolean;
+        fromArrangement?: true;
       }
     | undefined
   >(undefined);
@@ -1231,6 +1262,7 @@ function ThreadMessages({
   const lineRow =
     tree.parents.get(displayedBoundary ?? "") ?? displayedBoundary;
   const placed = useRef<typeof boundary>(undefined);
+  const restoredArrangementOpening = useRef<object | null | undefined>(null);
   // Focus as this panel opened, and whether pointer or keyboard input has
   // come since: either way the person owns focus now.
   const opened = useRef<{ focused: Element | null; interacted?: true }>({
@@ -1865,7 +1897,7 @@ function ThreadMessages({
         if (row) {
           const drift = contentTop(row) - anchor.top;
           const headroom =
-            orderChanged && ordered
+            anchor.fromArrangement || (orderChanged && ordered)
               ? Math.max(0, -(element.scrollTop + drift))
               : 0;
           if (headroom)
@@ -1873,7 +1905,13 @@ function ThreadMessages({
               "--thread-order-headroom",
               `${headroom}px`,
             );
-          correctScrollTop(element, drift + headroom);
+          const delta = drift + headroom;
+          correctScrollTop(
+            element,
+            anchor.fromArrangement
+              ? Math.round(element.scrollTop + delta) - element.scrollTop
+              : delta,
+          );
           // The scroll this correction reports is not the reader's either. A
           // reader who asked for the page had left any placed line.
           if (!anchor.following && lineTop.current === undefined)
@@ -1909,7 +1947,10 @@ function ThreadMessages({
     const placing = unreadBoundary !== undefined && placed.current !== boundary;
     if (placing) placed.current = boundary;
     const line =
-      !openLatest && placing && unreadBoundary
+      !openLatest &&
+      restoredArrangementOpening.current !== boundary.opening &&
+      placing &&
+      unreadBoundary
         ? element.querySelector<HTMLElement>("[data-new-messages-boundary]")
         : null;
     if (line) {
@@ -2100,11 +2141,11 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element) return;
     targetAnchor.current = undefined;
+    element.style.removeProperty("--thread-order-headroom");
     if (ordered) {
       olderAnchor.current = undefined;
       follow.current = false;
       restSheet();
-      element.style.removeProperty("--thread-order-headroom");
       if (newestAtTop) element.scrollTop = 0;
       latestRow(element)?.scrollIntoView({ block: "nearest" });
       setShowJumpToLatest(false);
@@ -2622,6 +2663,8 @@ function ThreadMessages({
     () => () => {
       restoring.current?.abort();
       restoring.current = undefined;
+      if (!positionedArrangement.current)
+        scroller.current?.style.removeProperty("--thread-order-headroom");
     },
     [view, messageId, navigation?.signal, revealRequest],
   );
@@ -2645,10 +2688,17 @@ function ThreadMessages({
         if (folded)
           setExpandedActivity((expanded) => new Set([...expanded, ...folded]));
         targetAnchor.current = undefined;
+        restoredArrangementOpening.current = boundary.opening;
         follow.current = false;
         const top =
           (scroller.current?.getBoundingClientRect().top ?? 0) + (offset ?? 0);
-        olderAnchor.current = { id, top, ancestors, following: false };
+        olderAnchor.current = {
+          id,
+          top,
+          ancestors,
+          following: false,
+          fromArrangement: true,
+        };
       }
       if (
         ready ||
@@ -2660,24 +2710,6 @@ function ThreadMessages({
         );
     });
   };
-  useLayoutEffect(() => {
-    if (!arrangement) return;
-    if (!ordered) {
-      setArrangement(undefined);
-      return;
-    }
-    if (omittedTarget) {
-      restoreNative(messageId);
-      return;
-    }
-    if (accessories.includes(ordered.owner)) return;
-    const saved = resizePosition.current?.anchor;
-    const id = saved?.element.dataset.messageId;
-    restoreNative(
-      ordered.ids.includes(id ?? "") ? id : ordered.ids[0],
-      ordered.ids.includes(id ?? "") ? saved?.top : undefined,
-    );
-  });
   const setReaderArrangement = (
     owner: object,
     list: ReaderList | null,
@@ -2704,31 +2736,13 @@ function ThreadMessages({
     )
       return false;
     const kept = new Set(ids ?? displayReplies.map((reply) => reply.id));
-    const rows = [
-      ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
-    ];
-    const { top, bottom, height } = element.getBoundingClientRect();
-    const middle = top + height / 2;
-    let nearest = -1;
-    let distance = Infinity;
-    for (const [index, row] of rows.entries()) {
-      const bounds = row.getBoundingClientRect();
-      const delta = Math.abs(bounds.top - middle);
-      if (bounds.bottom <= top || bounds.top >= bottom || delta >= distance)
-        continue;
-      distance = delta;
-      nearest = index;
-    }
-    const survives = (row: HTMLElement) =>
-      kept.has(row.dataset.messageId ?? "");
-    const index = Math.max(nearest, 0);
-    const row = options?.hold
-      ? rows.find((candidate) => candidate.dataset.messageId === options.hold)
-      : (rows.slice(index).find(survives) ??
-        rows.slice(0, index).reverse().find(survives));
-    const id = options?.hold ?? row?.dataset.messageId;
+    const { id, top, offset } = readerArrangementAnchor(
+      element,
+      kept,
+      options?.hold,
+    );
     if (!list) {
-      restoreNative(id, row ? contentTop(row) - top : undefined);
+      restoreNative(id, offset);
       return true;
     }
     restoring.current?.abort();
@@ -2739,7 +2753,7 @@ function ThreadMessages({
     olderAnchor.current = id
       ? {
           id,
-          top: row ? contentTop(row) : middle,
+          top,
           ancestors: tree.ancestors(id),
           following: false,
         }
@@ -3223,4 +3237,47 @@ function shownAnchor(anchor: { element: HTMLElement; top: number }) {
 function contentTop(row: HTMLElement) {
   return (row.querySelector(contentSelector) ?? row).getBoundingClientRect()
     .top;
+}
+
+function readerArrangementAnchor(
+  element: HTMLElement,
+  kept: ReadonlySet<string>,
+  hold?: string,
+  reading?: { viewportHeight: number; scrollTop: number; paddingTop: number },
+) {
+  const rows = [
+    ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
+  ];
+  const viewport = element.getBoundingClientRect();
+  const top = reading
+    ? viewport.top +
+      (reading.scrollTop - element.scrollTop) +
+      (Number.parseFloat(getComputedStyle(element).paddingTop) -
+        reading.paddingTop)
+    : viewport.top;
+  const height = reading?.viewportHeight ?? viewport.height;
+  const bottom = top + height;
+  const middle = top + height / 2;
+  let nearest = -1;
+  let distance = Infinity;
+  for (const [index, row] of rows.entries()) {
+    const bounds = row.getBoundingClientRect();
+    const delta = Math.abs(bounds.top - middle);
+    if (bounds.bottom <= top || bounds.top >= bottom || delta >= distance)
+      continue;
+    distance = delta;
+    nearest = index;
+  }
+  const survives = (row: HTMLElement) => kept.has(row.dataset.messageId ?? "");
+  const index = Math.max(nearest, 0);
+  const row = hold
+    ? rows.find((candidate) => candidate.dataset.messageId === hold)
+    : (rows.slice(index).find(survives) ??
+      rows.slice(0, index).reverse().find(survives));
+  const content = row ? contentTop(row) : undefined;
+  return {
+    id: hold ?? row?.dataset.messageId,
+    top: content ?? middle,
+    offset: content === undefined ? undefined : content - top,
+  };
 }

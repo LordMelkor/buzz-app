@@ -42,6 +42,7 @@ const compare = (a: ThreadCursor, b: ThreadCursor) =>
 
 // Undefined is an unread range; null means the relay proved exhaustion.
 type ThreadRange = ThreadCursor | null | undefined;
+type ThreadRefresh = { established: boolean; preserveAnchor: boolean };
 
 function withinThreadRange(range: ThreadRange, seconds: number, id: string) {
   return (
@@ -262,6 +263,7 @@ export function createThreadView({
   let pages = 0;
   let nativeRange: ThreadRange;
   let anchorUpper: ThreadCursor | undefined;
+  let anchorResume: ThreadResume | "keep" | undefined = "keep";
   let placedSelection: number | undefined;
   const inNativeRange = (seconds: number, id: string) =>
     withinThreadRange(nativeRange, seconds, id) &&
@@ -301,12 +303,12 @@ export function createThreadView({
   let readAt = -Infinity;
   let controller: AbortController | undefined;
   /** A refresh requested while a read runs; the stream's return carries over. */
-  let again: false | "refresh" | "established" = false;
+  let again: ThreadRefresh | undefined;
   /** An older page asked for while a read runs or a quiet failure waits, read
    * after it: `true`, or the frontier to read to. */
   let older: (() => number) | boolean = false;
   /** The read that failed transiently, which session recovery retries. */
-  let failed: "refresh" | "older" | undefined;
+  let failed: "refresh" | "anchor" | "older" | undefined;
   /** The read running is one for a missing parent, or `null` once the relay
    * rejected one: no other follows. See `advance`. */
   let seek: AbortController | null | undefined;
@@ -592,8 +594,9 @@ export function createThreadView({
       pages = 0;
       nativeRange = undefined;
       anchorUpper = undefined;
+      anchorResume = "keep";
       placedSelection = undefined;
-      again = false;
+      again = undefined;
       older = false;
       failed = undefined;
       shown = undefined;
@@ -633,7 +636,7 @@ export function createThreadView({
     if (older) {
       const through = older === true ? undefined : older;
       older = false;
-      void run(false, false, through);
+      void run(false, undefined, through);
     } else if (
       recover &&
       // A resumed view has no page of its own to read on from yet.
@@ -641,7 +644,7 @@ export function createThreadView({
       snapshot.status === "ready" &&
       snapshot.seeking
     )
-      void run(false, false, undefined, true);
+      void run(false, undefined, undefined, true);
   }
   if (
     !subthreadId &&
@@ -683,11 +686,12 @@ export function createThreadView({
     selectionController = undefined;
     selectionStaged = [];
     controller = undefined;
-    again = false;
+    again = undefined;
     older = false;
     failed = undefined;
     staged = [];
     shown = undefined;
+    anchorResume = "keep";
     if (exact) targetStatus = "loading";
     if (clear || !canAccess()) {
       remote = [];
@@ -907,7 +911,10 @@ export function createThreadView({
     landing: Awaited<ReturnType<typeof readThreadAnchor>>,
     extending: boolean,
   ) {
+    if (!extending && !anchorUpper && landing.upper)
+      anchorResume = thread.resume();
     anchorUpper = landing.upper;
+    if (!anchorUpper) anchorResume = "keep";
     if (extending) {
       publish();
       return;
@@ -915,7 +922,8 @@ export function createThreadView({
     controller?.abort();
     controller = undefined;
     staged = [];
-    older = again = false;
+    older = false;
+    again = undefined;
     failed = undefined;
     placedSelection = selectionRevision;
     nativeRange = landing.lower;
@@ -994,24 +1002,29 @@ export function createThreadView({
   /** Demand for an older page. It waits out a quiet failure, whose retry is
    * session recovery's. */
   async function more(through?: () => number) {
-    if (!failed) return run(false, false, through);
+    if (!failed) return run(false, undefined, through);
     older = through ?? (older || true);
     // The wait shows as the read it is for.
     publishStatus({ status: "loading", readKind: "older" });
   }
   async function run(
     replace: boolean,
-    established = false,
+    refresh?: ThreadRefresh,
     through?: () => number,
     /** For a missing parent, not a person: see `advance`. */
     sought = false,
   ) {
     if (disposed) return;
+    const established = refresh?.established ?? false;
     // A read someone asked for takes the place of one for a missing parent.
     if (controller && controller === seek) controller.abort();
     else if (controller) {
-      if (established) again = "established";
-      else if (replace) again ||= "refresh";
+      if (replace)
+        again = {
+          established: established || again?.established === true,
+          preserveAnchor:
+            refresh?.preserveAnchor === true && again?.preserveAnchor !== false,
+        };
       else older = through ?? (older || true);
       return;
     }
@@ -1039,10 +1052,16 @@ export function createThreadView({
     const active = () =>
       !disposed && !owned.signal.aborted && controller === owned;
     const fromAnchor = replace && anchorUpper !== undefined;
+    const repairUpper =
+      fromAnchor && refresh?.preserveAnchor ? anchorUpper : undefined;
+    const repairLower = repairUpper ? nativeRange : undefined;
     const targetPages = replace && !fromAnchor ? Math.max(1, pages) : 1;
-    let nextCursor = replace ? undefined : cursor;
+    let nextCursor = replace ? repairUpper : cursor;
     let nextPages = replace ? 0 : pages;
     let reachedRange: ThreadRange;
+    const needsAnchorCoverage = () =>
+      repairLower !== undefined &&
+      extendThreadRange(reachedRange, repairLower) !== reachedRange;
     let fetched: readonly RelayEvent[] = [];
     let branchSelection: { revision: number; id: string } | undefined;
     // Repair retains already-verified presentation; only a new/unavailable
@@ -1122,7 +1141,10 @@ export function createThreadView({
             {
               ...filter,
               kinds: STRICT_WINDOW_KINDS,
-              limit: nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
+              limit:
+                nextPages === 0 && !repairUpper
+                  ? INITIAL_WINDOW_SIZE
+                  : PAGE_SIZE,
               thread_window: true,
               ...(nextCursor
                 ? { until: nextCursor.created_at, before_id: nextCursor.id }
@@ -1166,6 +1188,7 @@ export function createThreadView({
           pages = 0;
           nativeRange = undefined;
           anchorUpper = undefined;
+          anchorResume = "keep";
           placedSelection = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
@@ -1187,6 +1210,7 @@ export function createThreadView({
         let page = 0;
         page < targetPages ||
         (mode === "older" && !reached && page < MAX_PAGES) ||
+        (needsAnchorCoverage() && page < MAX_PAGES) ||
         (through !== undefined && oldest > through() && nextPages < MAX_PAGES);
         page++
       ) {
@@ -1253,6 +1277,7 @@ export function createThreadView({
           pages = 0;
           nativeRange = undefined;
           anchorUpper = undefined;
+          anchorResume = "keep";
           placedSelection = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
@@ -1296,6 +1321,10 @@ export function createThreadView({
         if (!more) break;
       }
       if (!active()) return;
+      if (needsAnchorCoverage())
+        throw new Error(
+          "Thread history could not be refreshed within its page limit.",
+        );
       // A bounded response cannot retract observed evidence. Retain known edits,
       // tombstones and live rows even when a later finite read omits them. Replies
       // the re-read never reached sit past a gap it cannot show; those go. The
@@ -1317,17 +1346,20 @@ export function createThreadView({
       )
         return;
       rootUnavailable = false;
-      cursor = nextCursor;
-      pages = nextPages;
-      if (replace) {
-        anchorUpper = undefined;
-        placedSelection = undefined;
+      if (!repairUpper) {
+        cursor = nextCursor;
+        pages = nextPages;
+        if (replace) {
+          anchorUpper = undefined;
+          anchorResume = "keep";
+          placedSelection = undefined;
+        }
+        if (reachedRange !== undefined)
+          nativeRange = extendThreadRange(
+            unreached || fromAnchor ? undefined : nativeRange,
+            reachedRange,
+          );
       }
-      if (reachedRange !== undefined)
-        nativeRange = extendThreadRange(
-          unreached || fromAnchor ? undefined : nativeRange,
-          reachedRange,
-        );
       if (replace) readAt = startedAt;
       // While the stream is down (a drop mid-refresh ran stale() first) the
       // held replies stand; a view holding none, or a fill that gave them up,
@@ -1349,8 +1381,10 @@ export function createThreadView({
         error: undefined,
         readKind: undefined,
         direction: mode === "older" ? "older" : "forward",
-        canLoadMore: more && pages < MAX_PAGES,
-        limited: more && pages >= MAX_PAGES,
+        canLoadMore: repairUpper
+          ? snapshot.canLoadMore
+          : more && pages < MAX_PAGES,
+        limited: repairUpper ? snapshot.limited : more && pages >= MAX_PAGES,
       });
     } catch (error) {
       if (active()) {
@@ -1362,7 +1396,7 @@ export function createThreadView({
             ? transientStatus(error.status)
             : isRetryableRead(error))
         ) {
-          failed = replace ? "refresh" : "older";
+          failed = repairUpper ? "anchor" : replace ? "refresh" : "older";
           // The page a person asked for is still wanted once this recovers,
           // to the frontier asked for last.
           if (!replace && !sought && typeof older !== "function")
@@ -1399,15 +1433,15 @@ export function createThreadView({
         staged = [];
         controller = undefined;
         if (again && !disposed) {
-          const established = again === "established";
-          again = false;
-          void run(true, established);
+          const refresh = again;
+          again = undefined;
+          void run(true, refresh);
         } else advance();
         recover?.();
       }
     }
   }
-  return {
+  const thread = {
     channelId,
     // Staged verified IDs allow immediate live delete-of-overlay access checks,
     // without publishing the incomplete finite overlay into any shared view.
@@ -1423,8 +1457,7 @@ export function createThreadView({
      * rows are still resumed, or a retarget selected a reply, which can sit
      * outside the root's window. A retarget only to the root keeps its rows. */
     resume(): ThreadResume | "keep" | undefined {
-      if (controller || shown || selectedReply || anchorUpper || failed)
-        return "keep";
+      if (controller || shown || selectedReply || failed) return "keep";
       const { status, root, replies, direction, canLoadMore, limited } =
         snapshot;
       if (
@@ -1436,6 +1469,7 @@ export function createThreadView({
         !direction
       )
         return undefined;
+      if (anchorUpper) return anchorResume;
       return Object.freeze({
         root,
         // Pending local sends are the outbox's to show, not a resume's.
@@ -1460,7 +1494,7 @@ export function createThreadView({
       dropped = true;
       held ??= unverified();
       // A queued establishment was for the stream that just dropped.
-      if (again === "established") again = "refresh";
+      if (again) again.established = false;
     },
     /** The stream is back: refresh, reaching the replies held across the drop.
      * When the channel's replay was continuous (`resumed`) and the view was
@@ -1473,7 +1507,7 @@ export function createThreadView({
         !controller &&
         snapshot.status === "ready";
       liveAtDrop = false;
-      if (!live) return run(true, true);
+      if (!live) return run(true, { established: true, preserveAnchor: true });
       dropped = false;
       held = undefined;
       return Promise.resolve();
@@ -1493,6 +1527,8 @@ export function createThreadView({
      * which a view the stream dropped answers with its establishment refresh. */
     retry(timed?: boolean) {
       if (!failed || (dropped && !timed)) return;
+      if (failed === "anchor")
+        return void run(true, { established: false, preserveAnchor: true });
       if (failed === "refresh") return void run(true);
       failed = undefined;
       advance();
@@ -1533,4 +1569,5 @@ export function createThreadView({
       },
     } satisfies ThreadView,
   };
+  return thread;
 }
