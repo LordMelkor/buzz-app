@@ -1,4 +1,6 @@
+import { verifyEvent } from "nostr-tools";
 import { expect, test } from "./fixture.mjs";
+import { hoverMessage } from "./message-actions.mjs";
 import {
   closeSettings,
   openSettings,
@@ -323,6 +325,101 @@ test.describe("filter clear", () => {
     await page.keyboard.press("Enter");
     await expect.poll(() => published(next)?.id).toBeDefined();
     await expect(row(published(next))).toBeInViewport();
+  });
+
+  test("keeps an own nested reply with its parent after a placed clear", async ({
+    page,
+    app,
+  }, testInfo) => {
+    const thread = await clearFilter({ page, app }, testInfo, true);
+    const { root, replies, reader, row } = thread;
+    for (const receipt of app.pending) receipt.release();
+    await settle(page, reader);
+    await reader.evaluate((element) => {
+      element.scrollTop = (element.scrollHeight - element.clientHeight) / 2;
+    });
+    await reader.hover();
+    await page.mouse.wheel(0, -100);
+    await settle(page, reader);
+    const picked = await pickedReply(reader, root.id);
+    const parent = row(picked);
+    await hoverMessage(parent);
+    await parent.getByRole("button", { name: "Reply", exact: true }).click();
+    const input = page.getByRole("textbox", {
+      name: "Reply to thread",
+      exact: true,
+    });
+    const body = "Nested own reply";
+    await input.fill(body);
+    await settle(page, reader);
+    await expect(parent).toBeInViewport();
+    const before = await replyPosition(parent);
+    const listed = () =>
+      reader
+        .locator("ol [data-message-id]")
+        .evaluateAll((rows) =>
+          rows.map((element) => element.dataset.messageId),
+        );
+    const beforeIds = await listed();
+
+    let sent;
+    const { promise: hold, resolve: release } = Promise.withResolvers();
+    await page.route("**/api/relay/**/publish", async (route) => {
+      const event = route.request().postDataJSON();
+      if (event.content === body) {
+        sent = event;
+        await hold;
+      }
+      await route.continue();
+    });
+    let pending;
+    try {
+      await input.press("Enter");
+      await expect.poll(() => sent?.id).toBeDefined();
+      expect(verifyEvent(sent)).toBe(true);
+      expect(sent.tags.filter(([kind]) => kind === "e")).toEqual([
+        ["e", root.id, "", "root"],
+        ["e", picked.id, "", "reply"],
+      ]);
+      await expect(row(sent)).toBeInViewport();
+      await settle(page, reader);
+      pending = await replyPosition(parent);
+      expect((await listed()).filter((id) => id !== sent.id)).toEqual(
+        beforeIds,
+      );
+    } finally {
+      release();
+    }
+
+    await expect
+      .poll(() =>
+        app.report.publications.some(({ event }) => event?.id === sent.id),
+      )
+      .toBe(true);
+    const child = parent
+      .locator("xpath=ancestor::li[1]")
+      .locator(`[data-message-id="${sent.id}"]`);
+    await settle(page, reader);
+    const accepted = await replyPosition(parent);
+    await recordPositions(testInfo, before, pending, accepted);
+    await expect(child).toBeInViewport();
+    await expect(parent).toBeInViewport();
+    await expect(row(replies.at(-1))).toHaveCount(0);
+    expect((await listed()).filter((id) => id !== sent.id)).toEqual(beforeIds);
+    expect(
+      Math.max(
+        Math.abs(pending.offset - before.offset),
+        Math.abs(accepted.offset - before.offset),
+      ),
+    ).toBeLessThanOrEqual(55);
+
+    const jump = reader.getByRole("button", {
+      name: "Jump to latest",
+      exact: true,
+    });
+    await expect(jump).toBeVisible();
+    await jumpToLatest(thread);
+    await expect(jump).toBeHidden();
   });
 
   test("keeps the jump label while paging to newest after a settled clear", async ({
