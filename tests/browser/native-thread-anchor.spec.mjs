@@ -79,7 +79,7 @@ async function openArrangedThread(
   page,
   app,
   arrange,
-  { count = 140, cold = false } = {},
+  { count = 140, cold = false, openingSettled = false } = {},
 ) {
   await page.setViewportSize({ width: 1280, height: 650 });
   await open(page, app, { cold });
@@ -91,11 +91,24 @@ async function openArrangedThread(
       "primary",
       channel,
       index === 30 ? "Quartz lantern reply" : `Anchor reply ${index + 1}`,
-      false,
+      openingSettled && index === count - 1,
       false,
       root.id,
     ),
   );
+  const newest = replies.at(-1);
+  if (openingSettled) {
+    await expect
+      .poll(() =>
+        page.evaluate(
+          ({ channel, id }) =>
+            window.fixtureRelay.snapshot().session.unread.attention(channel, id)
+              .unread,
+          { channel, id: newest.id },
+        ),
+      )
+      .toBe(true);
+  }
   const { arranged, direction, hold, load } = arrange(replies);
   await page.evaluate(
     (request) => {
@@ -109,6 +122,7 @@ async function openArrangedThread(
       load,
     },
   );
+  const openingStart = app.report.queries.length;
   await clickRow(
     page,
     page
@@ -118,7 +132,22 @@ async function openArrangedThread(
   const reader = page.getByRole("region", { name: "Thread messages" });
   const row = ({ id }) => reader.locator(`ol [data-message-id="${id}"]`);
   const control = page.getByRole("button", { name: "Apply reader order" });
-  await expect(row(replies.at(-1))).toBeVisible();
+  await expect(row(newest)).toBeVisible();
+  if (openingSettled) {
+    const olderPage = await signedPage(app, root, replies.at(-11));
+    const reads = app.report.queries
+      .slice(openingStart)
+      .map(({ filter }) => filter);
+    const newestRead = reads.findIndex(
+      (filter) => filter.thread_window && filter["#e"]?.[0] === root.id,
+    );
+    expect(reads[newestRead]).toMatchObject({ limit: 10 });
+    expect(
+      reads.slice(newestRead + 1, reads.indexOf(olderPage.filter)),
+    ).toEqual(
+      expect.arrayContaining([expect.objectContaining({ ids: [root.id] })]),
+    );
+  }
   await control.click();
   await expect(row(arranged[0])).toBeInViewport();
   await expect(row(arranged.at(-1))).toHaveCount(1);
@@ -149,15 +178,17 @@ function recordPositions(testInfo, before, pending, settled) {
   });
 }
 
-test("filter clear holds the reply while restoring its native neighbors", async ({
-  page,
-  app,
-}, testInfo) => {
-  const thread = await openArrangedThread(page, app, (replies) => ({
-    arranged: [replies[30]],
-    direction: "ranked",
-    load: true,
-  }));
+async function clearFilter({ page, app }, testInfo, openingSettled) {
+  const thread = await openArrangedThread(
+    page,
+    app,
+    (replies) => ({
+      arranged: [replies[30]],
+      direction: "ranked",
+      load: true,
+    }),
+    { openingSettled },
+  );
   const { root, replies, reader, row } = thread;
   const target = replies[30];
   const before = await pickedReply(reader, root.id);
@@ -185,7 +216,17 @@ test("filter clear holds the reply while restoring its native neighbors", async 
   await expect(row(target)).toBeVisible();
   await jumpToLatest(thread);
   await expect(row(next)).toHaveCount(0);
-});
+}
+
+test("filter clear restores native neighbors while the opening pages older", ({
+  page,
+  app,
+}, testInfo) => clearFilter({ page, app }, testInfo, false));
+
+test("filter clear restores native neighbors after the opening settles", ({
+  page,
+  app,
+}, testInfo) => clearFilter({ page, app }, testInfo, true));
 
 test("reconnecting a stale thread after a deep clear keeps the same reply in place", async ({
   page,
