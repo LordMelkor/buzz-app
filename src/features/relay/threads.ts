@@ -58,6 +58,14 @@ function extendThreadRange(range: ThreadRange, edge: ThreadCursor | null) {
   return edge;
 }
 
+function retainsHeldReply(
+  id: string,
+  marked: ReadonlySet<string>,
+  hasPlacement: boolean,
+) {
+  return !hasPlacement && !marked.has(id);
+}
+
 export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
@@ -282,9 +290,6 @@ export function createThreadView({
       (!upper || afterUpperBound({ created_at: seconds, id }, upper))
     );
   };
-  const inReaderRange = (seconds: number, id: string) =>
-    (nativeRange !== undefined && !placement && !marked.has(id)) ||
-    inNativeRange(seconds, id);
   const isReply = (event: RelayEvent) =>
     !AUX.has(event.kind) &&
     event.id !== rootId &&
@@ -298,7 +303,9 @@ export function createThreadView({
         .filter(
           (event) =>
             isReply(event) &&
-            (mode === "legacy" || inReaderRange(event.created_at, event.id)) &&
+            (mode === "legacy" ||
+              retainsHeldReply(event.id, marked, !!placement) ||
+              inNativeRange(event.created_at, event.id)) &&
             event.id !== subthreadId &&
             !(exact && event.id === messageId),
         )
@@ -561,7 +568,8 @@ export function createThreadView({
     if (mode !== "legacy" && !subthreadId) {
       nextReplies = nextReplies.filter(
         (row) =>
-          inReaderRange(row.createdAt, row.id) ||
+          retainsHeldReply(row.id, marked, !!placement) ||
+          inNativeRange(row.createdAt, row.id) ||
           (placement?.revision !== selectionRevision &&
             (row.id === target?.id || row.id === selectedReply)) ||
           (!placement?.upper && deliveries.has(row.id)),

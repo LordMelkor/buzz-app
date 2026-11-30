@@ -1241,6 +1241,65 @@ const serving = (rows: readonly RelayEvent[]) => (f: ReadFilter) => {
 const windows = (requests: readonly ReadFilter[][]) =>
   requests.filter(([f]) => f?.thread_window).map(([f]) => f?.limit);
 
+function deferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+it("keeps a held reply listed when the first signed window fails", async () => {
+  const held = reply(1);
+  const h = await setup((filter) => (filter.ids ? [root] : []));
+  const ids = () => h.view.snapshot().replies.map(({ id }) => id);
+  h.traffic.receive([held]);
+  expect(ids()).toEqual([held.id]);
+
+  await h.view.refresh();
+
+  expect(windows(h.requests)).toEqual([10]);
+  expect(h.view.snapshot().status).toBe("error");
+  expect(ids()).toEqual([held.id]);
+});
+
+it.each([
+  ["ready", 11],
+  ["error", 10],
+] as const)(
+  "lists the first window while an opening refresh reaches a held reply (ends %s)",
+  async (status, newRows) => {
+    const held = at(1);
+    const history = [held, ...Array.from({ length: 11 }, (_, i) => at(i + 2))];
+    const newest = history.slice(-10);
+    const visible = [held, ...newest].map(({ id }) => id);
+    const serve = serving(history);
+    const requested = deferred();
+    const release = deferred();
+    const h = await setup(async (filter) => {
+      if (!filter.thread_window || filter.until === undefined)
+        return serve(filter);
+      requested.resolve();
+      await release.promise;
+      return status === "ready" ? serve(filter) : [];
+    });
+    const ids = () => h.view.snapshot().replies.map(({ id }) => id);
+    h.traffic.receive([held]);
+    const opening = h.view.refresh();
+    await Promise.race([requested.promise, opening]);
+    const pending = ids();
+    release.resolve();
+    await opening;
+
+    expect(windows(h.requests)).toEqual([10, 50]);
+    expect.soft(pending).toEqual(visible);
+    expect.soft(h.view.snapshot().status).toBe(status);
+    expect(ids()).toEqual(
+      [held, ...history.slice(-newRows)].map(({ id }) => id),
+    );
+  },
+);
+
 it("reopens at the newest page after closing from a deep native placement", async () => {
   const history = Array.from({ length: 140 }, (_, index) => at(index + 1));
   const target = history[30];
@@ -1466,6 +1525,13 @@ it.each([false, true])(
     );
     expect(ids(view)).toEqual(expected);
 
+    const beforeWindow = h.session.thread(channel, root.id);
+    expect(beforeWindow.snapshot().loaded?.map((row) => row.id)).toContain(
+      hit.id,
+    );
+    expect(ids(beforeWindow)).toEqual(expected);
+    beforeWindow.dispose();
+
     await h.session.readPage(filters, { fresh: true, nativeRangeOnly: true });
     expect(ids(view)).toEqual(expected);
     view.dispose();
@@ -1599,13 +1665,6 @@ it("reaches an admitted parent through native paging on reopen", async () => {
     child,
   ];
   const serve = serving(rows);
-  const deferred = () => {
-    let resolve = () => {};
-    const promise = new Promise<void>((complete) => {
-      resolve = complete;
-    });
-    return { promise, resolve };
-  };
   const continued = deferred();
   const release = deferred();
   const h = await setup(async (filter) => {
