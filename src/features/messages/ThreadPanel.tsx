@@ -29,6 +29,10 @@ import { useMessageSelectionCopy } from "./selection-copy";
 import { ReplySummary } from "./ReplySummary";
 import { ReplyBranch } from "./ReplyBranch";
 import { replyTree } from "./reply-tree";
+import { arrange } from "./thread-arrangement";
+import { ComposerAccessories } from "../conversation/ComposerAccessories";
+import type { Contribution } from "../../plugins/contributions";
+import type { ComposerAccessory } from "../conversation/contracts";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -169,6 +173,11 @@ export type ThreadPanelProps = {
 };
 
 // Read errors are diagnostics, not copy; the notice says what happened.
+const emptyAccessories: readonly Contribution<ComposerAccessory>[] = [];
+const noAccessories = () => emptyAccessories;
+const noAccessorySubscription = () => () => {};
+const noOwnReplies: ReadonlySet<string> = new Set();
+
 const THREAD_FAILED = "This thread didn’t load.";
 
 /** Whether replies new to this snapshot can be counted as live arrivals. A
@@ -755,6 +764,80 @@ function ThreadMessages({
     view.snapshot,
     view.snapshot,
   );
+  const registry = extensions?.accessories;
+  const accessories = useSyncExternalStore(
+    registry?.subscribe ?? noAccessorySubscription,
+    registry?.snapshot ?? noAccessories,
+    registry?.snapshot ?? noAccessories,
+  );
+  const [arrangement, setArrangement] = useState<{
+    owner: Contribution<ComposerAccessory>;
+    view: ThreadView;
+    root: string;
+    ids: readonly string[];
+    selection: string;
+    request: AbortSignal | undefined;
+    inlineRequest: typeof revealRequest;
+  }>();
+  const [ownReplies, setOwnReplies] = useState<{
+    view: ThreadView;
+    ids: ReadonlySet<string>;
+    ranked: ReadonlySet<string>;
+    arrangement: typeof arrangement;
+  }>();
+  const listed = useMemo(
+    () => arrangement && new Set(arrangement.ids),
+    [arrangement],
+  );
+  const omittedTarget =
+    arrangement &&
+    (messageId !== arrangement.selection ||
+      navigation?.signal !== arrangement.request ||
+      revealRequest !== arrangement.inlineRequest) &&
+    messageId !== arrangement.root &&
+    !listed?.has(messageId);
+  const ordered =
+    arrangement?.view === view &&
+    arrangement.root === snapshot.root?.id &&
+    accessories.includes(arrangement.owner) &&
+    !omittedTarget
+      ? arrangement
+      : undefined;
+  useLayoutEffect(() => {
+    if (arrangement && !ordered) setArrangement(undefined);
+  }, [arrangement, ordered]);
+  const loaded = snapshot.loaded ?? snapshot.replies;
+  const own = ownReplies?.view === view ? ownReplies.ids : noOwnReplies;
+  const rankedOwn =
+    ownReplies?.view === view && ownReplies.arrangement === ordered
+      ? ownReplies.ranked
+      : noOwnReplies;
+  const projection = useMemo(
+    () => (ordered ? arrange(loaded, ordered.ids, own, rankedOwn) : undefined),
+    [loaded, ordered, own, rankedOwn],
+  );
+  const displayReplies = projection?.replies ?? snapshot.replies;
+  const ranked = projection?.direction === "ranked";
+  const newestAtTop = projection?.direction === "descending";
+  const latestShownId =
+    projection && !ranked
+      ? (newestAtTop ? displayReplies[0] : displayReplies.at(-1))?.id
+      : undefined;
+  const latestRow = (element: HTMLElement) =>
+    [...element.querySelectorAll<HTMLElement>("[data-message-id]")].find(
+      (row) => row.dataset.messageId === latestShownId,
+    );
+  const latestInView = (element: HTMLElement) => {
+    if (!ordered)
+      return (
+        element.scrollHeight - element.clientHeight - element.scrollTop < 80
+      );
+    const row = latestRow(element);
+    if (!row) return true;
+    const viewport = element.getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    return bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+  };
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
     channelId,
@@ -777,20 +860,24 @@ function ThreadMessages({
     return current.status === "ready" ? current.root : undefined;
   }, [view]);
   const tree = useMemo(
-    () => replyTree(snapshot.replies, snapshot.root?.id),
-    [snapshot.replies, snapshot.root?.id],
+    () => replyTree(displayReplies, snapshot.root?.id),
+    [displayReplies, snapshot.root?.id],
+  );
+  const chronologicalTree = useMemo(
+    () => (ordered ? replyTree(loaded, snapshot.root?.id) : tree),
+    [ordered, loaded, snapshot.root?.id, tree],
   );
   const branchReplies = useMemo(() => {
     const branches = new Map<string, ChannelMessage[]>();
-    for (const reply of snapshot.replies) {
-      for (const ancestor of tree.ancestors(reply.id)) {
+    for (const reply of ordered ? loaded : snapshot.replies) {
+      for (const ancestor of chronologicalTree.ancestors(reply.id)) {
         const replies = branches.get(ancestor) ?? [];
         replies.push(reply);
         branches.set(ancestor, replies);
       }
     }
     return branches;
-  }, [tree, snapshot.replies]);
+  }, [chronologicalTree, loaded, ordered, snapshot.replies]);
   const subscribeUnread = useCallback(
     (listener: () => void) =>
       session.unread.subscribe(
@@ -863,9 +950,8 @@ function ThreadMessages({
       ? "Reply in thread"
       : `Reply in thread to ${senderName(root)}`;
   const rows = useMemo(
-    () =>
-      snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
-    [snapshot.root, snapshot.replies],
+    () => (snapshot.root ? [snapshot.root, ...loaded] : loaded),
+    [snapshot.root, loaded],
   );
   // Remembered agents follow the viewer's latest message here, not the root.
   // Undefined until the first page lands: the seeded root is not yet the thread.
@@ -1040,6 +1126,7 @@ function ThreadMessages({
   }, [tree, navigation?.signal]);
   // The row holding the reader's place through an older page, and whether the
   // page was read unasked, so that a reader at the latest reply follows still.
+  const positionedArrangement = useRef<typeof ordered>(undefined);
   const olderAnchor = useRef<
     | {
         id: string;
@@ -1163,6 +1250,7 @@ function ThreadMessages({
   // shown, in its parent's branch: commit that before restoring geometry.
   const shownTree = useRef(tree);
   useLayoutEffect(() => {
+    if (ordered) return;
     const added = (shownTree.current.children.get(undefined) ?? []).flatMap(
       (row) => tree.parents.get(row.id) ?? [],
     );
@@ -1172,7 +1260,7 @@ function ThreadMessages({
         if (added.every((id) => current.has(id))) return current;
         return new Set([...current, ...added]);
       });
-  }, [tree]);
+  }, [tree, ordered]);
   // Exact targets may precede their ancestors in bounded history. Reveal every
   // available ancestor as it arrives; missing parents remain visible at the top.
   useLayoutEffect(() => {
@@ -1290,7 +1378,15 @@ function ThreadMessages({
   const shownBoundary =
     unreadBoundary === undefined ? boundary.shown : unreadBoundary;
   // The line stays with a reply that moved under its late parent.
-  const lineRow = tree.parents.get(shownBoundary ?? "") ?? shownBoundary;
+  const arrangedUnread =
+    projection?.direction === "ascending"
+      ? displayReplies.find(
+          (row) => session.unread.attention(channelId, row.id).unread,
+        )?.id
+      : undefined;
+  const displayedBoundary = ordered ? arrangedUnread : shownBoundary;
+  const lineRow =
+    tree.parents.get(displayedBoundary ?? "") ?? displayedBoundary;
   const placed = useRef<typeof boundary>(undefined);
   // Focus as this panel opened, and whether pointer or keyboard input has
   // come since: either way the person owns focus now.
@@ -1400,6 +1496,7 @@ function ThreadMessages({
     const readThrough =
       since ?? session.unread.threadReadThrough(channelId, messageId);
     if (
+      !ordered &&
       known &&
       snapshot.direction === "older" &&
       (snapshot.canLoadMore || snapshot.limited) &&
@@ -1441,6 +1538,7 @@ function ThreadMessages({
     channelId,
     view,
     threadUnread,
+    ordered,
   ]);
   const [inlineReveal, setInlineReveal] = useState<AbortSignal>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each reveal request needs its own signal.
@@ -1576,36 +1674,37 @@ function ThreadMessages({
   const rootPresentation = useMemo(
     () =>
       activityPresentation(
-        snapshot.root?.audience === "agents"
-          ? [snapshot.root, ...snapshot.replies]
-          : snapshot.replies,
+        snapshot.root?.audience === "agents" ? rows : loaded,
         activitySnapshot,
         agentPubkeys,
         rootId,
       ),
-    [snapshot.root, snapshot.replies, activitySnapshot, agentPubkeys, rootId],
+    [
+      snapshot.root?.audience,
+      rows,
+      loaded,
+      activitySnapshot,
+      agentPubkeys,
+      rootId,
+    ],
   );
   const rootActivity = rootId ? rootPresentation.byRow.get(rootId) : undefined;
   // A stopped note may follow only a reply that is always shown: collapsed
   // branches do not mount their rows.
   // Each displayed level is projected alone, but a signed claim may name a
   // request loaded at another level.
-  const loadedRows = useMemo(
-    () =>
-      snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
-    [snapshot.root, snapshot.replies],
-  );
+  const loadedRows = rows;
   const rootReplies = useMemo(
     () =>
       activityPresentation(
-        tree.children.get(undefined) ?? [],
+        chronologicalTree.children.get(undefined) ?? [],
         activitySnapshot,
         agentPubkeys,
         rootId,
         undefined,
         loadedRows,
       ),
-    [tree, activitySnapshot, agentPubkeys, rootId, loadedRows],
+    [chronologicalTree, activitySnapshot, agentPubkeys, rootId, loadedRows],
   );
   const liveAgents = useLiveConversationAgents(session, channelId, rootId);
   const lastMessage = publicMessageNeighbor(rows, rows.length, -1);
@@ -1693,12 +1792,13 @@ function ThreadMessages({
   // Only legacy traversal is eager. Strict windows open at the newest page.
   useEffect(() => {
     if (
+      !ordered &&
       snapshot.direction !== "older" &&
       snapshot.status === "ready" &&
       snapshot.canLoadMore
     )
       void view.loadMore();
-  }, [view, snapshot]);
+  }, [view, snapshot, ordered]);
   useLayoutEffect(() => {
     const previous = previousReplies.current;
     const complete = countsArrivals(snapshot);
@@ -1777,6 +1877,12 @@ function ThreadMessages({
     // is the browser clamping it during this commit's layout, not the reader;
     // nor is any change while the reader was hidden, where WebKit drops the
     // offset under display: none and would show the reader at its top.
+    const orderChanged = positionedArrangement.current !== ordered;
+    if (orderChanged) {
+      positionedArrangement.current = ordered;
+      element.style.removeProperty("--thread-order-headroom");
+      if (ordered && !olderAnchor.current) element.scrollTop = 0;
+    }
     const reading = resizePosition.current;
     const clamped =
       reading !== undefined &&
@@ -1796,7 +1902,11 @@ function ThreadMessages({
       remounted.current = undefined;
       lineTop.current = undefined;
       jumpingToLatest.current = false;
-      follow.current = true;
+      follow.current = !ordered;
+      if (ordered && !ranked) {
+        if (newestAtTop) element.scrollTop = 0;
+        else latestRow(element)?.scrollIntoView({ block: "nearest" });
+      }
     } else if (
       navigation &&
       returning &&
@@ -1850,6 +1960,7 @@ function ThreadMessages({
           shownAnchor({ element: row, top: anchor.top }),
         );
     } else if (
+      !(ordered && orderChanged) &&
       !olderAnchor.current &&
       targetAnchor.current === undefined &&
       !follow.current &&
@@ -1906,12 +2017,22 @@ function ThreadMessages({
       const added = tree
         .ancestors(anchor.id)
         .filter((id) => !anchor.ancestors.includes(id));
-      if (added.every((id) => expanded.has(id))) {
+      if (ordered || added.every((id) => expanded.has(id))) {
         const row = [
           ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
         ].find((row) => row.dataset.messageId === anchor.id);
         if (row) {
-          correctScrollTop(element, contentTop(row) - anchor.top);
+          const drift = contentTop(row) - anchor.top;
+          const headroom =
+            orderChanged && ordered
+              ? Math.max(0, -(element.scrollTop + drift))
+              : 0;
+          if (headroom)
+            element.style.setProperty(
+              "--thread-order-headroom",
+              `${headroom}px`,
+            );
+          correctScrollTop(element, drift + headroom);
           // The scroll this correction reports is not the reader's either. A
           // reader who asked for the page had left any placed line.
           if (!anchor.following && lineTop.current === undefined)
@@ -1924,8 +2045,9 @@ function ThreadMessages({
           // follow it again.
           if (!anchor.following)
             follow.current =
+              !ordered &&
               element.scrollHeight - element.clientHeight - element.scrollTop <
-              1;
+                1;
           olderAnchor.current = undefined;
         }
       }
@@ -1984,6 +2106,7 @@ function ThreadMessages({
       )
         element.focus({ preventScroll: true });
     }
+    if (ordered && orderChanged && !olderAnchor.current) follow.current = false;
     if (follow.current) followEnd(element);
     positioned.current = true;
     if (!routePending) {
@@ -1993,10 +2116,9 @@ function ThreadMessages({
     if (jumpingToLatest.current) {
       setShowJumpToLatest(false);
     } else {
-      const bottom =
-        element.scrollHeight - element.clientHeight - element.scrollTop < 80;
-      setShowJumpToLatest(!bottom);
-      if (bottom) setNewMessageCount(0);
+      const latest = latestInView(element);
+      setShowJumpToLatest(!latest);
+      if (latest) setNewMessageCount(0);
     }
     captureResizePosition();
   }, [
@@ -2012,6 +2134,8 @@ function ThreadMessages({
     snapshot.canLoadMore,
     snapshot.direction,
     snapshot.root,
+    ordered,
+    latestShownId,
     messageId,
     rows,
     profiles,
@@ -2089,7 +2213,7 @@ function ThreadMessages({
       captureResizePosition();
       setSent(undefined);
     }
-  }, [sent, snapshot.replies, expanded, captureResizePosition]);
+  }, [sent, displayReplies, expanded, captureResizePosition]);
   // Parent commits already position history, exact targets and own sends. Save
   // their result; only child-only reflow and viewport resizing need correction.
   useLayoutEffect(() => {
@@ -2142,6 +2266,18 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element) return;
     targetAnchor.current = undefined;
+    if (ordered) {
+      olderAnchor.current = undefined;
+      follow.current = false;
+      restSheet();
+      element.style.removeProperty("--thread-order-headroom");
+      if (newestAtTop) element.scrollTop = 0;
+      latestRow(element)?.scrollIntoView({ block: "nearest" });
+      setShowJumpToLatest(false);
+      setNewMessageCount(0);
+      captureResizePosition();
+      return;
+    }
     positioned.current = true;
     follow.current = true;
     jumpingToLatest.current = true;
@@ -2182,7 +2318,10 @@ function ThreadMessages({
     ? new Date(snapshot.root.createdAt * 1000).toDateString()
     : undefined;
   function renderReplies(parent: string | undefined, depth = 0): ReactNode {
-    const chronologicalSiblings = tree.children.get(parent) ?? [];
+    const siblings = tree.children.get(parent) ?? [];
+    const chronologicalSiblings = ordered
+      ? (chronologicalTree.children.get(parent) ?? [])
+      : siblings;
     // Outcome captions stay within one displayed level, so a collapsed branch
     // cannot hide the reply that owns a request's outcome.
     const requestRows = new Map(
@@ -2199,13 +2338,14 @@ function ThreadMessages({
       (failure) => !tree.children.get(failure.id)?.length,
       loadedRows,
     );
-    const groups = [
-      ...presentation.groups,
-      ...relayedRuns(chronologicalSiblings, lineRow ?? undefined),
-    ].filter((group) =>
-      group.ids.every((id) => !tree.children.get(id)?.length),
-    );
-    const siblings = chronologicalSiblings;
+    const groups = ordered
+      ? []
+      : [
+          ...presentation.groups,
+          ...relayedRuns(chronologicalSiblings, lineRow ?? undefined),
+        ].filter((group) =>
+          group.ids.every((id) => !tree.children.get(id)?.length),
+        );
     const groupsByFirst = new Map(groups.map((group) => [group.ids[0], group]));
     const groupedIds = new Set(groups.flatMap((group) => group.ids));
     // A group stays open while any of its rows was opened, so one that gains
@@ -2224,6 +2364,7 @@ function ThreadMessages({
           : publicMessageNeighbor(siblings, index, 1);
       const children = tree.children.get(row.id);
       const continuation =
+        !ranked &&
         !!previousReply &&
         previousReply !== snapshot.root &&
         previousParent === parent &&
@@ -2237,7 +2378,7 @@ function ThreadMessages({
       // than the next top-level reply, so dividers inside one would read out of
       // order; the top level compares with its own previous row.
       const currentDay = new Date(row.createdAt * 1000).toDateString();
-      const day = depth === 0 && previousDay !== currentDay;
+      const day = !ranked && depth === 0 && previousDay !== currentDay;
       if (depth === 0) previousDay = currentDay;
       previousReply =
         children?.length && !expanded.has(row.id) ? undefined : row;
@@ -2259,6 +2400,13 @@ function ThreadMessages({
         const requestId = presentation.replyRequests.get(row.id);
         return (
           <MessageRow
+            stop={
+              ordered
+                ? rootPresentation.groups.find(
+                    (group) => group.workingUpdate?.id === row.id,
+                  )
+                : undefined
+            }
             representedAgents={stableActivity.agents(
               row.id,
               presentation.representedAgents.get(row.id),
@@ -2287,7 +2435,8 @@ function ThreadMessages({
               inside ||
               presentation.bubbleAnchors.has(row.id) ||
               (joinsLive && row.id === lastMessage?.id) ||
-              (!!nextRow &&
+              (!ranked &&
+                !!nextRow &&
                 continuesMessageGroup(row, nextRow) &&
                 !children?.length)
             }
@@ -2367,7 +2516,9 @@ function ThreadMessages({
             !snapshot.seeking &&
             row.replyParentId &&
             row.replyParentId !== rootId &&
-            !requestRows.has(row.replyParentId) && (
+            !requestRows.has(row.replyParentId) &&
+            (!ordered ||
+              !loaded.some((reply) => reply.id === row.replyParentId)) && (
               <p className={styles.threadNote}>
                 Earlier reply unavailable in loaded history.
               </p>
@@ -2411,6 +2562,7 @@ function ThreadMessages({
             </>
           )}
           <ReplyBranch
+            collapseAvailable={!ordered}
             message={message}
             hasReplies={!!children?.length}
             layout={continuation ? "continuation" : "thread"}
@@ -2432,7 +2584,7 @@ function ThreadMessages({
               />
             }
             depth={depth}
-            open={expanded.has(row.id)}
+            open={!!ordered || expanded.has(row.id)}
             onExpand={() => {
               follow.current = false;
               targetAnchor.current = undefined;
@@ -2448,7 +2600,7 @@ function ThreadMessages({
               );
             }}
           >
-            {expanded.has(row.id) && (
+            {(ordered || expanded.has(row.id)) && (
               <ol className={styles.threadList}>
                 {renderReplies(row.id, depth + 1)}
               </ol>
@@ -2458,7 +2610,7 @@ function ThreadMessages({
       );
     });
   }
-  const selectedParent = snapshot.replies.find((row) => row.id === replyParent);
+  const selectedParent = loaded.find((row) => row.id === replyParent);
   // A target kept from an earlier reader is judged once this one has read the
   // thread. Until then the reply box waits: it neither says the target is
   // gone nor sends to it.
@@ -2514,6 +2666,7 @@ function ThreadMessages({
     const element = scroller.current;
     if (
       !element ||
+      ordered ||
       !olderDemand.current ||
       snapshot.direction !== "older" ||
       snapshot.status !== "ready" ||
@@ -2592,6 +2745,7 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element) return;
     if (
+      !ordered &&
       filled.current !== messageId &&
       !revealSelected &&
       !snapshot.seeking &&
@@ -2622,6 +2776,79 @@ function ThreadMessages({
       void view.loadMore();
     } else void view.refresh();
   };
+  const setReaderArrangement = (
+    owner: object,
+    ids: readonly string[] | null,
+    options?: { hold?: string },
+  ) => {
+    const entry = registry?.snapshot().find((candidate) => candidate === owner);
+    const element = scroller.current;
+    if (
+      !entry ||
+      !element ||
+      !rootId ||
+      (ids === null && ordered?.owner !== entry)
+    )
+      return false;
+    // A pending exact visit owns the list until the selected row is placed.
+    if (
+      ids !== null &&
+      revealSignal &&
+      revealed.current !== revealSignal &&
+      messageId !== rootId &&
+      !ids.includes(messageId)
+    )
+      return false;
+    const kept = new Set(ids ?? snapshot.replies.map((reply) => reply.id));
+    const rows = [
+      ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
+    ];
+    const { top, bottom, height } = element.getBoundingClientRect();
+    const middle = top + height / 2;
+    let nearest = -1;
+    let distance = Infinity;
+    for (const [index, row] of rows.entries()) {
+      const bounds = row.getBoundingClientRect();
+      const delta = Math.abs(bounds.top - middle);
+      if (bounds.bottom <= top || bounds.top >= bottom || delta >= distance)
+        continue;
+      distance = delta;
+      nearest = index;
+    }
+    const survives = (row: HTMLElement) =>
+      kept.has(row.dataset.messageId ?? "");
+    const index = Math.max(nearest, 0);
+    const row = options?.hold
+      ? rows.find((candidate) => candidate.dataset.messageId === options.hold)
+      : (rows.slice(index).find(survives) ??
+        rows.slice(0, index).reverse().find(survives));
+    const id = options?.hold ?? row?.dataset.messageId;
+    targetAnchor.current = undefined;
+    lineTop.current = undefined;
+    follow.current = false;
+    olderAnchor.current = id
+      ? {
+          id,
+          top: row ? contentTop(row) : middle,
+          ancestors: tree.ancestors(id),
+          following: false,
+        }
+      : undefined;
+    setArrangement(
+      ids === null
+        ? undefined
+        : {
+            owner: entry,
+            view,
+            root: rootId,
+            ids: [...kept],
+            selection: messageId,
+            request: navigation?.signal,
+            inlineRequest: revealRequest,
+          },
+    );
+    return true;
+  };
   return (
     <MessageEditScope>
       <Reading
@@ -2638,7 +2865,7 @@ function ThreadMessages({
         // Projected branches and replies with unavailable roots only mark visible rows.
         // For a full thread, use display order to break same-second ties.
         latestMessageId={
-          snapshot.root && !subthreadId
+          snapshot.root && !subthreadId && !ordered
             ? snapshot.replies.reduce<ChannelMessage | undefined>(
                 (latest, row) =>
                   !latest || compareMessages(row, latest) > 0 ? row : latest,
@@ -2647,11 +2874,29 @@ function ThreadMessages({
             : undefined
         }
       />
+      {registry && (
+        <ComposerAccessories
+          registry={registry}
+          placement="reader"
+          className={styles.readerBar}
+          readerArrangement={{
+            owner: ordered?.owner,
+            set: setReaderArrangement,
+          }}
+          loaded={loaded}
+          session={session}
+          scope={scope}
+          channelId={channelId}
+          threadRootId={rootId}
+          canOpen={(url) => canOpenLink?.(url) ?? false}
+          open={(url) => onOpenLink(url, rootId ? { rootId } : undefined)}
+        />
+      )}
       {/* The reader's scrollport, with its edge material for a sheet. */}
       <div
         className={styles.threadHistoryFrame}
         data-thread-history-frame=""
-        data-jump-visible={showJumpToLatest || undefined}
+        data-jump-visible={(!ranked && showJumpToLatest) || undefined}
       >
         <section
           ref={scroller}
@@ -2667,7 +2912,7 @@ function ThreadMessages({
           aria-label="Thread messages"
           aria-busy={positioning}
           data-positioning={positioning || undefined}
-          data-jump-visible={showJumpToLatest || undefined}
+          data-jump-visible={(!ranked && showJumpToLatest) || undefined}
           data-trailing={trailing ? "" : undefined}
           onFocus={(event) => revealSheetFocus(event.target)}
           onScroll={(event) => {
@@ -2696,9 +2941,7 @@ function ThreadMessages({
                 previous.contentHeight !== element.scrollHeight)
             )
               return;
-            const bottom =
-              element.scrollHeight - element.clientHeight - element.scrollTop <
-              80;
+            const latest = latestInView(element);
             if (jumpingToLatest.current) return;
             captureResizePosition();
             if (element.scrollTop !== lineTop.current) {
@@ -2714,12 +2957,13 @@ function ThreadMessages({
               )
                 olderAnchor.current.following = true;
               follow.current =
-                bottom &&
+                !ordered &&
+                latest &&
                 (!olderAnchor.current || olderAnchor.current.following);
               lineTop.current = undefined;
             }
-            setShowJumpToLatest(!bottom);
-            if (bottom) setNewMessageCount(0);
+            setShowJumpToLatest(!latest);
+            if (latest) setNewMessageCount(0);
             loadOlder();
           }}
           onWheel={(event) => {
@@ -2756,7 +3000,7 @@ function ThreadMessages({
           tabIndex={0}
         >
           <JumpToLatestButton
-            visible={showJumpToLatest}
+            visible={!ranked && showJumpToLatest}
             newMessageCount={newMessageCount}
             onClick={jumpToLatest}
           />
@@ -3022,7 +3266,21 @@ function ThreadMessages({
             restSheet();
             targetAnchor.current = undefined;
             positioned.current = true;
-            follow.current = !selectedParent;
+            follow.current = !ordered && !selectedParent;
+            setOwnReplies((previous) => ({
+              view,
+              ids: new Set([
+                ...(previous?.view === view ? previous.ids : []),
+                id,
+              ]),
+              arrangement: ordered,
+              ranked: new Set([
+                ...(previous?.view === view && previous.arrangement === ordered
+                  ? previous.ranked
+                  : []),
+                id,
+              ]),
+            }));
             // Never count this composer's own send as a new arrival.
             previousReplies.current.ids.add(id);
             if (selectedParent)

@@ -1,5 +1,6 @@
 // Installed fixture code only; app composition, manager, contributions and UI remain production.
 import { soloRegionFixture } from "./solo-region-fixture";
+import { readerOrderFixture } from "../fixtures/reader-order";
 import { companionPlugins } from "./companion-fixture";
 import { trailingBrief, trailingCard } from "./trailing-fixture";
 import { AsideWidget, type AsideSize } from "./aside-fixture";
@@ -233,6 +234,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
     },
   },
   soloRegionFixture,
+  readerOrderFixture,
   {
     manifest: {
       id: "fixture.notices",

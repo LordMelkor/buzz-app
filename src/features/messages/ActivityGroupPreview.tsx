@@ -72,19 +72,6 @@ export function ActivityGroupPreview({
     group.liveParticipants,
     group.requestId,
   );
-  useActivityTypingReplacement(
-    session
-      ? {
-          session,
-          channelId: row.channelId,
-          threadRootId: row.threadRootId,
-          pubkey: row.authorId,
-          requestId: group.requestId,
-        }
-      : undefined,
-    !!group.requestId,
-    group.presentedParticipants,
-  );
   // While collapsed, this group's dots are the working cue for its request's
   // working agents, so the conversation shows no second one for that request
   // until a newer message follows the group. Expanded, the working update

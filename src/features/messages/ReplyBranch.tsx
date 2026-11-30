@@ -18,6 +18,7 @@ export function ReplyBranch({
   summary,
   label,
   collapseLabel,
+  collapseAvailable = true,
   hasReplies,
   open,
   depth,
@@ -30,6 +31,7 @@ export function ReplyBranch({
   summary: ReactNode;
   label: string;
   collapseLabel: string;
+  collapseAvailable?: boolean;
   hasReplies: boolean;
   open: boolean;
   depth: number;
@@ -121,7 +123,7 @@ export function ReplyBranch({
         className={styles.replyBranchPanel}
         hidden={!open}
       >
-        {open && hasReplies && (
+        {open && hasReplies && collapseAvailable && (
           <button
             ref={collapseRef}
             type="button"

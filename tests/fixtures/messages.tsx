@@ -35,10 +35,14 @@ import {
 } from "../../src/features/relay/testing";
 import type { ReadFilter, RelayEvent } from "../../src/features/relay/events";
 import type { Attachment } from "../../src/features/relay/contracts";
+import { readerOrderFixture } from "./reader-order";
 import "../../src/shared/styles/globals.css";
 
-const strictWindows = new URLSearchParams(location.search).has("threadWindow");
-const nestedWindow = new URLSearchParams(location.search).has("nestedWindow");
+const searchParams = new URLSearchParams(location.search);
+const strictWindows = searchParams.has("threadWindow");
+const nestedWindow = searchParams.has("nestedWindow");
+const readerOrder = searchParams.has("readerOrder");
+const customReplyCount = Number(searchParams.get("replyCount"));
 // The thread's height in px. Without it the thread is as tall as its content
 // allows, which a journey cannot set.
 const threadHeight =
@@ -59,7 +63,9 @@ const channelTwo = strictWindows
   : "two";
 const context = new Context();
 const plugins = createPluginManager(context, {
-  bundled: [],
+  bundled: readerOrder
+    ? [{ ...readerOrderFixture, enabledByDefault: true }]
+    : [],
   builtIn: conversationFeatures,
 });
 const extensions = new ConversationService(context);
@@ -120,7 +126,9 @@ const roots = [
             ],
           ]
         : []),
-      ...media.map((item) => ["imeta", `url ${item.url}`, "m image/png"]),
+      ...(readerOrder
+        ? []
+        : media.map((item) => ["imeta", `url ${item.url}`, "m image/png"])),
     ],
   }),
   message(viewer, channelOne, "Second root", 2),
@@ -131,24 +139,36 @@ function channelOf(event: RelayEvent) {
   if (!id) throw new Error("Missing fixture channel");
   return id;
 }
-const replies = roots.flatMap((root) =>
-  Array.from({ length: forwarded ? 1 : strictWindows ? 303 : 60 }, (_, i) =>
-    i === 0 && root === roots[0]
-      ? signed(viewer, {
-          kind: 9,
-          content: "Reply with image",
-          created_at: 10,
-          tags: [
-            ["h", channelOne],
-            ["e", root.id, "", "reply"],
-            ["imeta", `url ${replyAttachment.url}`, "m image/png"],
-          ],
-        })
-      : message(
-          viewer,
-          channelOf(root),
-          i === 59 && root === roots[0]
-            ? `## Markdown reply
+const replies = customReplyCount
+  ? Array.from({ length: customReplyCount }, (_, i) =>
+      message(
+        i % 3 === 0 ? agent : viewer,
+        channelOne,
+        `Thread reply ${i + 1}`,
+        11 + i,
+        [["e", roots[0].id, "", "reply"]],
+      ),
+    )
+  : roots.flatMap((root) =>
+      Array.from(
+        { length: forwarded ? 1 : strictWindows ? 303 : 60 },
+        (_, i) =>
+          i === 0 && root === roots[0]
+            ? signed(viewer, {
+                kind: 9,
+                content: "Reply with image",
+                created_at: 10,
+                tags: [
+                  ["h", channelOne],
+                  ["e", root.id, "", "reply"],
+                  ["imeta", `url ${replyAttachment.url}`, "m image/png"],
+                ],
+              })
+            : message(
+                viewer,
+                channelOf(root),
+                i === 59 && root === roots[0]
+                  ? `## Markdown reply
 **Bold**, *italic*, and ~~done~~
 
 first
@@ -173,20 +193,20 @@ const message = "${"wide-content-".repeat(35)}";
 \`\`\`
 
 [Safe link](https://example.com/path) [Unhandled link](https://example.com/unhandled)`
-            : `${root.content} reply ${i}`,
-          10 + i,
-          [
-            ["e", root.id, "", "reply"],
-            ...(i === 59 && root === roots[0]
-              ? ([
-                  ["emoji", "_lead", "https://emoji.test/lead.png"],
-                  ["emoji", "trail_", "https://emoji.test/trail.png"],
-                ] satisfies string[][])
-              : []),
-          ],
-        ),
-  ),
-);
+                  : `${root.content} reply ${i}`,
+                10 + i,
+                [
+                  ["e", root.id, "", "reply"],
+                  ...(i === 59 && root === roots[0]
+                    ? ([
+                        ["emoji", "_lead", "https://emoji.test/lead.png"],
+                        ["emoji", "trail_", "https://emoji.test/trail.png"],
+                      ] satisfies string[][])
+                    : []),
+                ],
+              ),
+      ),
+    );
 const exactReply = replies[0];
 if (!exactReply) throw new Error("Missing exact reply fixture");
 // The oldest reply in the initial window has a parent in page two.
@@ -235,7 +255,14 @@ const agentReply = signed(agent, {
     ["e", roots[0].id, "", "reply"],
   ],
 });
-const events = [...roots, ...replies, exactReaction, agentReply];
+if (readerOrder)
+  window.fixtureReaderOrder = {
+    rootId: roots[0].id,
+    ids: replies.map(({ id }) => id),
+  };
+const events = customReplyCount
+  ? [...roots, ...replies]
+  : [...roots, ...replies, exactReaction, agentReply];
 
 function createClipboardGate() {
   let release = () => {};
