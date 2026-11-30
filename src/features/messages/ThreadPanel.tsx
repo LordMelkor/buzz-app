@@ -29,7 +29,11 @@ import { useMessageSelectionCopy } from "./selection-copy";
 import { ReplySummary } from "./ReplySummary";
 import { ReplyBranch } from "./ReplyBranch";
 import { replyTree } from "./reply-tree";
-import { arrange } from "./thread-arrangement";
+import {
+  arrange,
+  heldReplyTarget,
+  overlapsViewport,
+} from "./thread-arrangement";
 import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import type { Contribution } from "../../plugins/contributions";
 import type { ComposerAccessory, ReaderList } from "../conversation/contracts";
@@ -781,6 +785,7 @@ function ThreadMessages({
       owner: Contribution<ComposerAccessory>;
       view: ThreadView;
       root: string;
+      initialHold?: { id: string; top: number } | undefined;
       selection: string;
       request: AbortSignal | undefined;
       inlineRequest: typeof revealRequest;
@@ -838,7 +843,7 @@ function ThreadMessages({
     if (!row) return true;
     const viewport = element.getBoundingClientRect();
     const bounds = row.getBoundingClientRect();
-    return bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+    return overlapsViewport(bounds, viewport);
   };
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
@@ -1914,6 +1919,12 @@ function ThreadMessages({
     if (orderChanged) {
       positionedArrangement.current = ordered;
       element.style.removeProperty("--thread-order-headroom");
+      if (ordered?.initialHold)
+        olderAnchor.current = {
+          ...ordered.initialHold,
+          ancestors: tree.ancestors(ordered.initialHold.id),
+          following: false,
+        };
       if (ordered && !olderAnchor.current) element.scrollTop = 0;
     }
     const reading = resizePosition.current;
@@ -2932,18 +2943,24 @@ function ThreadMessages({
     targetAnchor.current = undefined;
     lineTop.current = undefined;
     follow.current = false;
-    olderAnchor.current = id
-      ? {
-          id,
-          top,
-          ancestors: tree.ancestors(id),
-          following: false,
-        }
-      : undefined;
+    const initialHold =
+      id && options?.hold !== undefined && offset === undefined
+        ? { id, top }
+        : undefined;
+    olderAnchor.current =
+      id && !initialHold
+        ? {
+            id,
+            top,
+            ancestors: tree.ancestors(id),
+            following: false,
+          }
+        : undefined;
     setArrangement({
       owner: entry,
       view,
       root: rootId,
+      initialHold,
       ids: [...kept],
       direction: list.direction,
       selection: messageId,
@@ -3483,25 +3500,41 @@ function readerArrangementAnchor(
   const height = reading?.viewportHeight ?? viewport.height;
   const bottom = top + height;
   const middle = top + height / 2;
+  if (hold !== undefined) {
+    const row = rows.find((candidate) => candidate.dataset.messageId === hold);
+    const bounds = row?.getBoundingClientRect();
+    return {
+      id: hold,
+      ...heldReplyTarget(
+        { top, bottom, paddingTop: reading?.paddingTop ?? paddingTop },
+        row && bounds
+          ? {
+              top: bounds.top,
+              bottom: bounds.bottom,
+              contentTop: contentTop(row),
+            }
+          : undefined,
+      ),
+    };
+  }
   let nearest = -1;
   let distance = Infinity;
   for (const [index, row] of rows.entries()) {
     const bounds = row.getBoundingClientRect();
     const delta = Math.abs(bounds.top - middle);
-    if (bounds.bottom <= top || bounds.top >= bottom || delta >= distance)
+    if (!overlapsViewport(bounds, { top, bottom }) || delta >= distance)
       continue;
     distance = delta;
     nearest = index;
   }
   const survives = (row: HTMLElement) => kept.has(row.dataset.messageId ?? "");
   const index = Math.max(nearest, 0);
-  const row = hold
-    ? rows.find((candidate) => candidate.dataset.messageId === hold)
-    : (rows.slice(index).find(survives) ??
-      rows.slice(0, index).reverse().find(survives));
+  const row =
+    rows.slice(index).find(survives) ??
+    rows.slice(0, index).reverse().find(survives);
   const content = row ? contentTop(row) : undefined;
   return {
-    id: hold ?? row?.dataset.messageId,
+    id: row?.dataset.messageId,
     top: content ?? middle,
     offset:
       content === undefined
