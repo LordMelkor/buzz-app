@@ -344,8 +344,11 @@ export function createRelaySession(
     event: RelayEvent;
     revision: number;
     incoming?: "replay" | "live";
+    nativeRangeOnly?: boolean | undefined;
   }>(4096, 8 * 1024 * 1024);
-  const observations = new Set<(events: readonly RelayEvent[]) => void>();
+  const observations = new Set<
+    (events: readonly RelayEvent[], marked?: ReadonlySet<string>) => void
+  >();
   const incomingListeners = new Set<IncomingListener>();
   const liveEventListeners = new Set<LiveListener>();
   const replayListeners = new Set<LiveListener>();
@@ -859,6 +862,8 @@ export function createRelaySession(
       channelTraffic,
       beforeInbox,
       settings?.signal,
+      undefined,
+      settings?.nativeRangeOnly,
     );
     // Discovery must see signed grants/removals even when their channel is
     // currently denied; only the store interprets roster completeness.
@@ -967,6 +972,7 @@ export function createRelaySession(
     ) => void,
     signal?: AbortSignal,
     incomingPhase?: "replay" | "live",
+    nativeRangeOnly?: boolean,
   ): readonly RelayEvent[] {
     if (closed) return [];
     // Authority precedes every projection, even in a batch containing both a
@@ -999,9 +1005,12 @@ export function createRelaySession(
       "events.reconcile",
       events[0]?.id ?? "empty",
       () => {
+        const marked = nativeRangeOnly ? new Set<string>() : undefined;
         for (const event of visible) {
           ownerMentionStore?.confirm(event, canConfirmOwnerMentions);
           const previous = recent.peek(event.id);
+          if (marked && (!previous || previous.nativeRangeOnly))
+            marked.add(event.id);
           // Replay can precede a fresh live copy. Keep alert receipt separate from content receipt.
           const incoming = [9, 40002, 40008].includes(event.kind)
             ? incomingPhase === "live" || previous?.incoming === "live"
@@ -1017,6 +1026,7 @@ export function createRelaySession(
             event,
             revision: ++revision,
             ...(incoming ? { incoming } : {}),
+            nativeRangeOnly: marked?.has(event.id),
           });
         }
         activity.messagesChanged(visible);
@@ -1038,7 +1048,7 @@ export function createRelaySession(
         if (channelTraffic) channels.accept(visible);
         for (const listener of observations) {
           if (closed || epoch !== accessEpoch) return;
-          listener(visible);
+          listener(visible, marked);
         }
       },
       visible.length,
@@ -3268,11 +3278,14 @@ export function createRelaySession(
         },
       };
       const seed = recent.peek(messageId)?.event ?? retainedEvent(messageId);
-      const retained = recent.entries().map(([, item]) => item.event);
+      const cached = recent.entries();
+      const retained = cached.map(([, item]) => item.event);
       const saved = options?.exact
         ? undefined
         : resumes.get(`${channelId}:${messageId}`);
       const resume = saved && resumeAfter(saved, retained);
+      const admitThread = (events: readonly RelayEvent[], mark?: boolean) =>
+        accept(events, false, undefined, undefined, undefined, mark);
       const thread = createThreadView({
         channelId,
         messageId,
@@ -3281,12 +3294,12 @@ export function createRelaySession(
         agentOwner: profiles.queries.owner,
         reader: options?.exact ? targetReader : verified,
         targetReader,
-        admitTarget: (events) => accept(events, false),
+        admitTarget: admitThread,
         exact: options?.exact ?? false,
         openedRoot: options?.openedRoot,
         subthread: options?.subthread ?? false,
         priority: options?.priority,
-        admit: options?.exact ? (events) => accept(events, false) : undefined,
+        admit: options?.exact ? admitThread : undefined,
         seed,
         resume,
         local: localViews,
@@ -3304,7 +3317,13 @@ export function createRelaySession(
       // Without its root retained, a first open admits none of these; a view
       // shown from a resume must not either, or a reply the relay no longer
       // returns would outlive its refresh.
-      if (seed || !resume) thread.receive(retained);
+      if (seed || !resume)
+        thread.receive(
+          retained,
+          new Set(
+            cached.filter(([, item]) => item.nativeRangeOnly).map(([id]) => id),
+          ),
+        );
       observations.add(thread.receive);
       const unsubscribe = localViews?.subscribe(thread.localChanged);
       const unsubscribeOwner = profiles.queries.subscribe(thread.ownersChanged);
