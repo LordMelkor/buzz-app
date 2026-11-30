@@ -185,7 +185,6 @@ const THREAD_FAILED = "This thread didn’t load.";
  * them while an older page loads or has failed. A refresh may replace the
  * rows, and a view over its memory limit or missing its root has dropped them. */
 function countsArrivals(snapshot: ThreadSnapshot) {
-  if (snapshot.anchored) return false;
   if (snapshot.direction !== "older")
     return snapshot.status === "ready" && !snapshot.canLoadMore;
   if (snapshot.resumed) return false;
@@ -196,6 +195,12 @@ function countsArrivals(snapshot: ThreadSnapshot) {
       !!snapshot.root &&
       (snapshot.status === "loading" || snapshot.status === "error"))
   );
+}
+
+function arrivalReplies(snapshot: ThreadSnapshot) {
+  return snapshot.anchored
+    ? (snapshot.loaded ?? snapshot.replies)
+    : snapshot.replies;
 }
 
 /** The ids of the folded group, activity or relayed, that holds a reply. */
@@ -1110,11 +1115,12 @@ function ThreadMessages({
   const jumpTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  const repliesForArrivals = arrivalReplies(snapshot);
   const previousReplies = useRef({
-    ids: new Set(snapshot.replies.map((reply) => reply.id)),
+    ids: new Set(repliesForArrivals.map((reply) => reply.id)),
     latestCreatedAt: Math.max(
       0,
-      ...snapshot.replies.map((reply) => reply.createdAt),
+      ...repliesForArrivals.map((reply) => reply.createdAt),
     ),
     complete: countsArrivals(snapshot),
   });
@@ -1834,7 +1840,7 @@ function ThreadMessages({
     if (!complete && !previous.complete) return;
     const arrivals =
       complete && previous.complete
-        ? snapshot.replies.filter(
+        ? repliesForArrivals.filter(
             (reply) =>
               !previous.ids.has(reply.id) &&
               reply.createdAt >= previous.latestCreatedAt,
@@ -1842,16 +1848,16 @@ function ThreadMessages({
         : 0;
     if (complete)
       previousReplies.current = {
-        ids: new Set(snapshot.replies.map((reply) => reply.id)),
+        ids: new Set(repliesForArrivals.map((reply) => reply.id)),
         latestCreatedAt: Math.max(
           previous.latestCreatedAt,
-          ...snapshot.replies.map((reply) => reply.createdAt),
+          ...repliesForArrivals.map((reply) => reply.createdAt),
         ),
         complete: true,
       };
     if (arrivals > 0 && !follow.current)
       setNewMessageCount((count) => count + arrivals);
-  }, [snapshot]);
+  }, [repliesForArrivals, snapshot]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Rendered rows/profiles change scroll height; sending is explicit navigation intent.
   useLayoutEffect(() => {
     const element = scroller.current;
