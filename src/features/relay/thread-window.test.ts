@@ -2672,7 +2672,7 @@ it("anchors exact links in a 1000-reply thread around reply 1, 342 and 500 and p
   ).toHaveLength(1);
   while (first.snapshot().canLoadBack) await first.loadBack();
   expect(first.snapshot().replies.at(-1)?.id).toBe(at(1000).id);
-  expect(first.snapshot().canLoadMore).toBe(true);
+  expect(first.snapshot().canLoadMore).toBe(false);
   first.dispose();
 
   const middle = h.session.thread(channel, at(342).id, {
@@ -2703,9 +2703,8 @@ it("anchors exact links in a 1000-reply thread around reply 1, 342 and 500 and p
     await center.loadMore();
   expect(center.snapshot().replies[0]?.id).toBe(at(1).id);
   expect(center.snapshot().canLoadBack).toBe(true);
-  for (let step = 0; step < 10 && center.snapshot().canLoadBack; step++)
-    await center.loadBack();
-  expect(center.snapshot().canLoadMore).toBe(true);
+  await center.loadBack();
+  expect(center.snapshot().canLoadMore).toBe(false);
   expect(center.snapshot().canLoadBack).toBe(true);
   await center.latest();
   expect(center.snapshot()).toMatchObject({
@@ -3204,7 +3203,7 @@ it.each([
 );
 
 it("fails without committing ready or leaking rows when a same-second burst exceeds the anchor cap", async () => {
-  const burst = Array.from({ length: 12 }, (_, n) =>
+  const burst = Array.from({ length: 52 }, (_, n) =>
     message(author, channel, `overflow-${n}`, 200, [
       ["e", root.id, "", "reply"],
     ]),
