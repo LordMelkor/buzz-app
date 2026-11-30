@@ -288,6 +288,43 @@ test.describe("filter clear", () => {
     await jumpAfterClear(thread);
   });
 
+  test("shows an own reply at the latest end after a placed clear", async ({
+    page,
+    app,
+  }, testInfo) => {
+    const { reader, row } = await clearFilter({ page, app }, testInfo, true);
+    const jump = reader.locator("[data-jump-to-latest]");
+    await expect(jump).toHaveText("Jump to latest");
+
+    const body = "Following up after clearing the filter";
+    const input = page.getByRole("textbox", {
+      name: "Reply to thread",
+      exact: true,
+    });
+    await input.fill(body);
+    await input.press("Enter");
+    const published = (content) =>
+      app.report.publications.find(({ event }) => event?.content === content)
+        ?.event;
+    await expect.poll(() => published(body)?.id).toBeDefined();
+    await expect(row(published(body))).toBeInViewport();
+    await expect
+      .poll(() =>
+        reader.evaluate(
+          (element) =>
+            element.scrollHeight - element.clientHeight - element.scrollTop,
+        ),
+      )
+      .toBeLessThanOrEqual(1);
+    await expect(jump).toBeHidden();
+
+    const next = "Another reply without clicking the composer";
+    await page.keyboard.type(next);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => published(next)?.id).toBeDefined();
+    await expect(row(published(next))).toBeInViewport();
+  });
+
   test("keeps the jump label while paging to newest after a settled clear", async ({
     page,
     app,

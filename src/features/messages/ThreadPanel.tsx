@@ -812,6 +812,10 @@ function ThreadMessages({
     arrangement?.view === view && arrangement.root === snapshot.root?.id
       ? arrangement
       : undefined;
+  const currentOrder = useRef(ordered);
+  useLayoutEffect(() => {
+    currentOrder.current = ordered;
+  }, [ordered]);
   const loaded = snapshot.loaded ?? snapshot.replies;
   const own = ownReplies?.view === view ? ownReplies.ids : noOwnReplies;
   const rankedOwn =
@@ -2325,12 +2329,12 @@ function ThreadMessages({
     selectedOffset,
     followEnd,
   ]);
-  const jumpToLatest = () => {
+  const jumpToLatest = (focusScroller = true) => {
     const element = scroller.current;
     if (!element) return;
     targetAnchor.current = undefined;
     element.style.removeProperty("--thread-order-headroom");
-    if (ordered) {
+    if (currentOrder.current) {
       olderAnchor.current = undefined;
       follow.current = false;
       restSheet();
@@ -2343,9 +2347,9 @@ function ThreadMessages({
     }
     positioned.current = true;
     follow.current = true;
-    if (snapshot.anchored) void view.refreshLatest?.();
+    if (view.snapshot().anchored) void view.refreshLatest?.();
     jumpingToLatest.current = true;
-    element.focus({ preventScroll: true });
+    if (focusScroller) element.focus({ preventScroll: true });
     setShowJumpToLatest(false);
     setNewMessageCount(0);
     restSheet();
@@ -3130,7 +3134,7 @@ function ThreadMessages({
           <JumpToLatestButton
             visible={!ranked && showJumpToLatest}
             newMessageCount={newMessageCount}
-            onClick={jumpToLatest}
+            onClick={() => jumpToLatest()}
           />
           <OverflowBatchContext value={true}>
             <MessageContextMenus>
@@ -3424,6 +3428,13 @@ function ThreadMessages({
             if (targetKey)
               retireReplyTarget(session, scope, targetKey, replyParent);
             setSent(id);
+            const current = view.snapshot();
+            if (current.anchored && !currentOrder.current) {
+              const reply = (current.loaded ?? current.replies).find(
+                (row) => row.id === id,
+              );
+              if (reply?.replyParentId === composerRoot.id) jumpToLatest(false);
+            }
           }}
         />
       )}
