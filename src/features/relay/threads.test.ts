@@ -1090,30 +1090,46 @@ it("drops stale root content when the finite root is missing, then slides a lega
 });
 
 it("holds one oversized page rather than wiping the thread", async () => {
-  const h = seeded();
-  const payload = "x".repeat(7 * 1024 * 1024);
-  const loading = h.view.refresh();
-  const page = Array.from({ length: 5 }, (_, index) => reply(payload, index + 2));
-  h.next().respond([root, ...page]);
-  await loading;
-  expect(h.view.snapshot()).toMatchObject({
-    status: "ready",
-    error: undefined,
-    root: { id: root.id },
+  const page = ["first", "second", "third"].map((text, i) =>
+    reply(text, i + 2),
+  );
+  const thread = createThreadView({
+    channelId: "a",
+    messageId: root.id,
+    relayAuthor: relay.pubkey,
+    reader: { read: async () => [root, ...page] },
+    seed: root,
+    local: undefined,
+    canAccess: () => true,
+    visible: (events) => events,
+    notify: (listener) => listener(),
+    maxEvents: 2,
   });
-  expect(h.view.snapshot().replies).toHaveLength(5);
+  try {
+    await thread.view.refresh();
+    expect(thread.view.snapshot()).toMatchObject({
+      status: "ready",
+      error: undefined,
+      root: { id: root.id },
+    });
+    expect(thread.view.snapshot().replies.map((row) => row.id)).toEqual(
+      page.map((row) => row.id),
+    );
+  } finally {
+    thread.view.dispose();
+  }
 });
 
 it("counts the window as full once the byte budget evicts a page, so automatic traversal stops", async () => {
   const h = seeded();
   const loading = h.view.refresh();
-  h.next().respond([root, reply("x".repeat(1 << 20), 10)]);
+  h.next().respond([root, reply("x".repeat(7 << 20), 10)]);
   await loading;
-  for (let page = 2; page <= 4; page++) {
+  for (let page = 2; page <= 5; page++) {
     const more = h.view.loadMore();
-    h.next().respond([root, reply("x".repeat(1 << 20), page * 10)]);
+    h.next().respond([root, reply("x".repeat(7 << 20), page * 10)]);
     await more;
-    expect(h.view.snapshot().limited).toBe(page === 4);
+    expect(h.view.snapshot().limited).toBe(page === 5);
   }
   expect(h.view.snapshot()).toMatchObject({
     canLoadBack: true,
@@ -1154,9 +1170,12 @@ const summaryBudgetFixture = (() => {
   });
 })();
 
-it.each(["live", "read"])(
+it.each([
+  ["live", false, 1997],
+  ["read", true, 999],
+] as const)(
   "compacts superseded summaries before the %s thread budget without evicting messages or tombstones",
-  async (source) => {
+  async (source, canLoadBack, replyCount) => {
     const { deleted, summaries, events, tombstone, overflow } =
       summaryBudgetFixture;
     const thread = createThreadView({
@@ -1196,11 +1215,9 @@ it.each(["live", "read"])(
       expect(thread.view.snapshot()).toMatchObject({
         error: undefined,
         root: { id: root.id },
-        canLoadBack: source === "read",
+        canLoadBack,
       });
-      expect(thread.view.snapshot().replies).toHaveLength(
-        source === "read" ? 999 : 999 + 998,
-      );
+      expect(thread.view.snapshot().replies).toHaveLength(replyCount);
       expect(thread.events()).toContain(tombstone);
     } finally {
       thread.view.dispose();
@@ -1522,7 +1539,7 @@ it("shows the viewer's confirmed reply while newer pages are evicted, though its
           (row.created_at === filter.until &&
             row.id > (filter.before_id ?? "")),
       );
-      const page = eligible.slice(0, filter?.limit);
+      const page = eligible.slice(0, Math.min(filter?.limit ?? 10, 10));
       const last = page.at(-1);
       const more = eligible.length > page.length && last;
       return [
@@ -1555,7 +1572,7 @@ it("shows the viewer's confirmed reply while newer pages are evicted, though its
     notify: (listener) => listener(),
   });
   await thread.view.refresh();
-  for (let page = 1; page <= 10; page++) await thread.view.loadMore();
+  for (let page = 1; page <= 50; page++) await thread.view.loadMore();
   expect(thread.view.snapshot().canLoadBack).toBe(true);
   const mine = answer(900, viewer);
   const theirs = answer(901);

@@ -2037,7 +2037,11 @@ it("pages a 2,050-reply strict thread all the way to its oldest reply", async ()
 
 /** A relay serving `rows` newest first, with the overlays of each page. */
 const pager =
-  (rows: RelayEvent[], overlays: RelayEvent[] = []) =>
+  (
+    rows: RelayEvent[],
+    overlays: RelayEvent[] = [],
+    strictPageSize = Infinity,
+  ) =>
   (filter: ReadFilter): readonly RelayEvent[] => {
     if (filter.ids) return [root];
     const eligible = [...rows]
@@ -2049,7 +2053,10 @@ const pager =
           (row.created_at === filter.until &&
             row.id > (filter.before_id ?? "")),
       );
-    const page = eligible.slice(0, filter.limit);
+    const page = eligible.slice(
+      0,
+      Math.min(filter.limit ?? Infinity, strictPageSize),
+    );
     const last = page.at(-1);
     return [
       ...page,
@@ -2068,18 +2075,18 @@ const ids = (h: {
   view: { snapshot(): { replies: readonly { id: string }[] } };
 }) => new Set(h.view.snapshot().replies.map((row) => row.id));
 
-it("slides past ten pages, gating live replies above the window, repairing only resident pages, and reopening at the newest", async () => {
+it("slides past fifty pages, gating live replies above the window, repairing only resident pages, and reopening at the newest", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page < 10; page++) await h.view.loadMore();
+  for (let page = 1; page < 50; page++) await h.view.loadMore();
   expect(h.view.snapshot()).toMatchObject({
     canLoadMore: true,
     canLoadBack: false,
     limited: true,
   });
-  expect(h.view.snapshot().replies).toHaveLength(460);
-  // The eleventh page evicts the newest: the window holds pages 1–10.
+  expect(h.view.snapshot().replies).toHaveLength(500);
+  // The fifty-first page evicts the newest: the window holds pages 1–50.
   await h.view.loadMore();
   expect(h.view.snapshot()).toMatchObject({
     status: "ready",
@@ -2099,7 +2106,7 @@ it("slides past ten pages, gating live replies above the window, repairing only 
   let before = h.requests.length;
   await h.view.refresh();
   const repair = h.requests.slice(before);
-  expect(repair).toHaveLength(11);
+  expect(repair).toHaveLength(51);
   expect(repair[1]?.[0]).toMatchObject({
     until: at(611).created_at,
     before_id: at(611).id,
@@ -2131,7 +2138,7 @@ it("re-reads an evicted page without resurrecting a deletion or detaching a resi
     ["e", parent.id, "", "reply"],
   ]);
   rows.push(child);
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
   const deleted = at(615);
   h.traffic.receive([
@@ -2143,7 +2150,7 @@ it("re-reads an evicted page without resurrecting a deletion or detaching a resi
     }),
   ]);
   expect(ids(h).has(deleted.id)).toBe(false);
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   expect(ids(h).has(child.id)).toBe(false);
   // A lagging replica still serves the deleted reply when its page is read
   // again; the deletion outlived its eviction.
@@ -2154,7 +2161,7 @@ it("re-reads an evicted page without resurrecting a deletion or detaching a resi
   expect(h.requests.at(-1)?.[0]).not.toHaveProperty("until");
   expect(ids(h).has(child.id)).toBe(true);
   expect(ids(h).has(deleted.id)).toBe(false);
-  // Page 10 went with the return, all but the resident child's parent.
+  // Page 50 went with the return, all but the resident child's parent.
   expect(h.view.snapshot()).toMatchObject({
     canLoadMore: true,
     canLoadBack: false,
@@ -2166,9 +2173,9 @@ it("re-reads an evicted page without resurrecting a deletion or detaching a resi
 
 it("applies a live deletion of a reply evicted earlier when its page is read again", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const deleted = at(615);
   expect(ids(h).has(deleted.id)).toBe(false);
   h.traffic.receive([
@@ -2186,14 +2193,14 @@ it("applies a live deletion of a reply evicted earlier when its page is read aga
 
 it("keeps the window when reading back never reaches its boundary, leaving Jump to latest available", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const resident = ids(h);
   rows.push(...Array.from({ length: 500 }, (_, n) => at(621 + n)));
   const before = h.requests.length;
   await h.view.loadBack();
-  expect(h.requests.slice(before)).toHaveLength(11);
+  expect(h.requests.slice(before)).toHaveLength(51);
   expect(h.view.snapshot()).toMatchObject({
     status: "ready",
     canLoadBack: true,
@@ -2206,12 +2213,12 @@ it("keeps the window when reading back never reaches its boundary, leaving Jump 
 }, 30_000);
 
 it("keeps rejected loadBack pages out of other session observers and admits accepted pages after overlap", async () => {
-  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const rows = Array.from({ length: 310 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows, [], 5));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const resident = ids(h);
-  const burst = Array.from({ length: 550 }, (_, n) => at(621 + n));
+  const burst = Array.from({ length: 275 }, (_, n) => at(311 + n));
   rows.push(...burst);
   const burstIds = new Set(burst.map((row) => row.id));
   const seen = new Set<string>();
@@ -2233,8 +2240,8 @@ it("keeps rejected loadBack pages out of other session observers and admits acce
     expect(ids(h)).toEqual(resident);
     expect([...seen].filter((id) => burstIds.has(id))).toEqual([]);
 
-    rows.length = 620;
-    const accepted = Array.from({ length: 20 }, (_, n) => at(1200 + n));
+    rows.length = 310;
+    const accepted = Array.from({ length: 10 }, (_, n) => at(600 + n));
     rows.push(...accepted);
     while (h.view.snapshot().canLoadBack) await h.view.loadBack();
     record();
@@ -2250,12 +2257,12 @@ it("keeps rejected loadBack pages out of other session observers and admits acce
 });
 
 it("resumes an unreached loadBack where the previous read stopped without repeating requests", async () => {
-  const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const rows = Array.from({ length: 310 }, (_, n) => at(n + 1));
+  const h = await setup(pager(rows, [], 5));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const resident = ids(h);
-  rows.push(...Array.from({ length: 500 }, (_, n) => at(621 + n)));
+  rows.push(...Array.from({ length: 250 }, (_, n) => at(311 + n)));
 
   const beforeFirst = h.requests.length;
   await h.view.loadBack();
@@ -2263,7 +2270,7 @@ it("resumes an unreached loadBack where the previous read stopped without repeat
     .slice(beforeFirst)
     .flat()
     .filter((filter) => filter.thread_window);
-  expect(firstWindows).toHaveLength(10);
+  expect(firstWindows).toHaveLength(50);
   expect(ids(h)).toEqual(resident);
   const firstCursors = new Set(
     firstWindows.map(
@@ -2284,10 +2291,10 @@ it("resumes an unreached loadBack where the previous read stopped without repeat
     status: "ready",
     canLoadBack: true,
   });
-  expect(ids(h).has(at(620).id)).toBe(true);
-  expect(ids(h).has(at(650).id)).toBe(true);
+  expect(ids(h).has(at(306).id)).toBe(true);
+  expect(ids(h).has(at(310).id)).toBe(true);
   while (h.view.snapshot().canLoadBack) await h.view.loadBack();
-  expect(ids(h).has(at(1120).id)).toBe(true);
+  expect(ids(h).has(at(560).id)).toBe(true);
 });
 
 it("divides the only resident page when live replies outgrow the budget, then reads its evicted half again", async () => {
@@ -2295,7 +2302,7 @@ it("divides the only resident page when live replies outgrow the budget, then re
   const h = await setup(pager(rows));
   await h.view.refresh();
   for (let n = 0; n < 5; n++) {
-    const big = message(author, channel, "x".repeat(1 << 20), 1000 + n, [
+    const big = message(author, channel, "x".repeat(7 << 20), 1000 + n, [
       ["e", root.id, "", "reply"],
     ]);
     rows.push(big);
@@ -2319,16 +2326,16 @@ it("divides the only resident page when live replies outgrow the budget, then re
 
 it("keeps the page being read when a live overlay fills a detached window", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   expect(ids(h).has(at(111).id)).toBe(true);
   expect(ids(h).has(at(610).id)).toBe(true);
   h.traffic.receive([
     signed(author, {
       kind: 40003,
       created_at: 9000,
-      content: "x".repeat(4 * 1024 * 1024 - 100_000),
+      content: "x".repeat(32 * 1024 * 1024 - 100_000),
       tags: [["e", at(300).id]],
     }),
   ]);
@@ -2339,7 +2346,7 @@ it("keeps the page being read when a live overlay fills a detached window", asyn
 
 it("admits a live reply that arrives while Jump to latest reads the newest page", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const serve = pager(rows);
+  const serve = pager(rows, [], 10);
   let hold: Promise<void> | undefined;
   const h = await setup(async (f) => {
     const page = serve(f);
@@ -2347,7 +2354,7 @@ it("admits a live reply that arrives while Jump to latest reads the newest page"
     return page;
   });
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   let release!: () => void;
   hold = new Promise<void>((resolve) => {
     release = resolve;
@@ -2368,7 +2375,7 @@ it("admits a live reply that arrives while Jump to latest reads the newest page"
 it("reopens at the newest page after a failed page read that Jump to latest waited behind", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
   let down = false;
-  const serve = pager(rows);
+  const serve = pager(rows, [], 10);
   const h = await setup((f) => {
     if (down && f.thread_window) throw new TypeError("offline");
     return serve(f);
@@ -2376,7 +2383,7 @@ it("reopens at the newest page after a failed page read that Jump to latest wait
   h.traffic.state({ status: "connected", routes: [] });
   const view = h.session.thread(channel, root.id, { reading: true });
   await view.refresh();
-  for (let page = 1; page <= 10; page++) await view.loadMore();
+  for (let page = 1; page <= 50; page++) await view.loadMore();
   expect(view.snapshot()).toMatchObject({ canLoadBack: true });
   vi.spyOn(Math, "random").mockReturnValue(1);
   vi.useFakeTimers();
@@ -2405,11 +2412,11 @@ it("reopens at the newest page after a failed page read that Jump to latest wait
 
 it("keeps a reply being answered loaded through eviction until the target clears", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
   h.view.pin(at(615).id);
   expect(h.view.snapshot().pinnedTarget?.id).toBe(at(615).id);
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   expect(h.view.snapshot().pinnedTarget?.id).toBe(at(615).id);
   expect(ids(h).has(at(615).id)).toBe(false);
   expect(ids(h).has(at(618).id)).toBe(false);
@@ -2433,7 +2440,7 @@ it("keeps a reply being answered loaded through eviction until the target clears
     ["e", mid2.id, "", "reply"],
   ]);
   const branchRows = [anchor, ...rows, mid1, mid2, deepPin];
-  const serveBranch = pager(branchRows);
+  const serveBranch = pager(branchRows, [], 10);
   const branchH = await setup((filter) => {
     if (filter.ids)
       return [root, ...branchRows].filter((event) =>
@@ -2449,7 +2456,7 @@ it("keeps a reply being answered loaded through eviction until the target clears
   await branch.refresh();
   branch.pin(deepPin.id);
   expect(branch.snapshot().pinnedTarget?.id).toBe(deepPin.id);
-  for (let page = 1; page <= 10; page++) await branch.loadMore();
+  for (let page = 1; page <= 50; page++) await branch.loadMore();
   expect(branch.snapshot().pinnedTarget?.id).toBe(deepPin.id);
   const branchIds = new Set(branch.snapshot().replies.map((row) => row.id));
   expect(branchIds.has(deepPin.id)).toBe(false);
@@ -2462,10 +2469,10 @@ it("keeps a reply being answered loaded through eviction until the target clears
 
 it("withdraws a pinned reply once its deletion arrives", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
   h.view.pin(at(615).id);
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   expect(h.view.snapshot().pinnedTarget?.id).toBe(at(615).id);
   h.traffic.receive([
     signed(author, {
@@ -2481,7 +2488,7 @@ it("withdraws a pinned reply once its deletion arrives", async () => {
 
 it("retains deletions for replies held outside a detached window", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const serve = pager(rows);
+  const serve = pager(rows, [], 10);
   let hold: Promise<void> | undefined;
   let started!: () => void;
   const latestStarted = new Promise<void>((resolve) => {
@@ -2496,7 +2503,7 @@ it("retains deletions for replies held outside a detached window", async () => {
     return page;
   });
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   let release!: () => void;
   hold = new Promise<void>((resolve) => {
     release = resolve;
@@ -2521,7 +2528,7 @@ it("retains deletions for replies held outside a detached window", async () => {
   await h.view.refresh();
   expect(ids(h).has(late.id)).toBe(false);
 
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const idleLate = at(701);
   rows.push(idleLate);
   h.traffic.receive([idleLate]);
@@ -2539,9 +2546,9 @@ it("retains deletions for replies held outside a detached window", async () => {
 
 it("fills an evicted page that a backdated reply grew, leaving no gap before the window", async () => {
   const rows = Array.from({ length: 620 }, (_, n) => at(n + 1));
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   const backdated = message(author, channel, "backdated", 10 * 615 + 5, [
     ["e", root.id, "", "reply"],
   ]);
@@ -2577,15 +2584,15 @@ it("keeps every reply of a busy second when a page boundary falls inside it", as
       .filter((row) => row.created_at !== cutSecond)
       .map((row) => row.id),
   );
-  const h = await setup(pager(rows));
+  const h = await setup(pager(rows, [], 10));
   await h.view.refresh();
-  for (let page = 1; page <= 10; page++) await h.view.loadMore();
+  for (let page = 1; page <= 50; page++) await h.view.loadMore();
   expect(ids(h)).toEqual(expectedDetached);
   const bottomBeforeBack = h.view.snapshot().replies.at(-1)?.id;
   await h.view.refresh();
   expect(ids(h)).toEqual(expectedDetached);
   await h.view.loadBack();
-  expect(ids(h)).toEqual(new Set(newest.slice(0, 460).map((row) => row.id)));
+  expect(ids(h)).toEqual(new Set(newest.slice(0, 500).map((row) => row.id)));
   const afterBack = h.view.snapshot().replies;
   const boundaryIndex = afterBack.findIndex(
     (row) => row.id === bottomBeforeBack,
