@@ -1223,6 +1223,52 @@ const serving = (rows: readonly RelayEvent[]) => (f: ReadFilter) => {
 const windows = (requests: readonly ReadFilter[][]) =>
   requests.filter(([f]) => f?.thread_window).map(([f]) => f?.limit);
 
+it("keeps an unselected Search hit out of native history until paging reaches it", async () => {
+  const hitAuthor = keypair();
+  const hit = message(hitAuthor, channel, "reply 31", 310, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const latest = Array.from({ length: 10 }, (_, index) => at(870 + index));
+  const history = [hit, at(869), ...latest];
+  const h = await setup((filter) => {
+    if (filter.authors?.includes(hitAuthor.pubkey)) return [hit];
+    if (filter.ids?.includes(hit.id)) return [hit];
+    return serving(history)(filter);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id);
+  await view.refresh();
+  expect(view.snapshot().replies.map((reply) => reply.id)).toEqual(
+    latest.map((reply) => reply.id),
+  );
+
+  const { events } = await h.session.readPage(
+    [{ kinds: [9], "#h": [channel], authors: [hitAuthor.pubkey], limit: 50 }],
+    { fresh: true, priority: "foreground" },
+  );
+  expect(events.map((event) => event.id)).toContain(hit.id);
+  const ids = (view: typeof h.view) =>
+    view.snapshot().replies.map((row) => row.id);
+  expect(ids(view)).toEqual(latest.map((row) => row.id));
+
+  view.dispose();
+  const reopened = h.session.thread(channel, root.id);
+  expect(ids(reopened)).toEqual(latest.map((row) => row.id));
+  await reopened.refresh();
+  expect(ids(reopened)).toEqual(latest.map((row) => row.id));
+
+  const clicked = h.session.thread(channel, hit.id, { exact: true });
+  await clicked.refresh();
+  expect(clicked.snapshot().target?.id).toBe(hit.id);
+  expect(ids(clicked)).toContain(hit.id);
+  clicked.dispose();
+
+  await reopened.loadMore();
+  expect(ids(reopened)).toEqual(history.map((row) => row.id));
+  reopened.dispose();
+});
+
 it("shows a read view's window, then reads older pages for the parent of a loaded reply, and leaves other views bounded", async () => {
   const parent = filler(0);
   const child = nested("child", 100, parent.id);

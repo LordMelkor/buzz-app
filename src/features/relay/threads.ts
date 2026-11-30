@@ -35,6 +35,23 @@ const inChannel = (event: EventData, channelId: string) =>
 const compare = (a: ThreadCursor, b: ThreadCursor) =>
   a.created_at - b.created_at || a.id.localeCompare(b.id);
 
+// Undefined is an unread range; null means the relay proved exhaustion.
+type ThreadRange = ThreadCursor | null | undefined;
+
+function withinThreadRange(range: ThreadRange, seconds: number, id: string) {
+  return (
+    range === null ||
+    (range !== undefined &&
+      (seconds > range.created_at ||
+        (seconds === range.created_at && id <= range.id)))
+  );
+}
+
+function extendThreadRange(range: ThreadRange, edge: ThreadCursor | null) {
+  if (edge && withinThreadRange(range, edge.created_at, edge.id)) return range;
+  return edge;
+}
+
 export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
@@ -65,6 +82,7 @@ export type ThreadResume = Readonly<{
   root: ChannelMessage;
   replies: readonly ChannelMessage[];
   direction: "older" | "forward";
+  range?: ThreadRange;
   canLoadMore: boolean;
   limited: boolean;
 }>;
@@ -225,7 +243,7 @@ export function createThreadView({
   let selectionController: AbortController | undefined;
   let selectionRevision = 0;
   // A selected reply stays in the rows after a retarget back to the root.
-  let selectedReply = false;
+  let selectedReply: string | undefined;
   // Strict reads require transport-supplied binding authority. Missing scope is
   // a configuration error, not evidence of an old relay that permits fallback.
   let mode: "probe" | "older" | "legacy" = canonicalChannel.test(channelId)
@@ -233,6 +251,7 @@ export function createThreadView({
     : "legacy";
   let cursor: ThreadCursor | undefined;
   let pages = 0;
+  let nativeRange: ThreadRange;
   const isReply = (event: RelayEvent) =>
     !AUX.has(event.kind) &&
     event.id !== rootId &&
@@ -246,6 +265,8 @@ export function createThreadView({
         .filter(
           (event) =>
             isReply(event) &&
+            (mode === "legacy" ||
+              withinThreadRange(nativeRange, event.created_at, event.id)) &&
             event.id !== subthreadId &&
             !(exact && event.id === messageId),
         )
@@ -479,7 +500,7 @@ export function createThreadView({
     const readable = rows.filter(
       (row) => !exact || row.id !== messageId || targetStatus === "ready",
     );
-    const nextReplies = readable
+    let nextReplies = readable
       .filter(
         (row) =>
           row.id !== displayedRoot &&
@@ -488,6 +509,15 @@ export function createThreadView({
       .sort(compareMessages);
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
+    if (mode !== "legacy" && !subthreadId) {
+      nextReplies = nextReplies.filter(
+        (row) =>
+          withinThreadRange(nativeRange, row.createdAt, row.id) ||
+          row.id === target?.id ||
+          row.id === selectedReply ||
+          deliveries.has(row.id),
+      );
+    }
     let nextRoot = !rootUnavailable
       ? readable.find((row) => row.id === displayedRoot)
       : undefined;
@@ -528,6 +558,7 @@ export function createThreadView({
       rootId = undefined;
       cursor = undefined;
       pages = 0;
+      nativeRange = undefined;
       again = false;
       older = false;
       failed = undefined;
@@ -601,6 +632,7 @@ export function createThreadView({
   ) {
     rootId = messageId;
     shown = resume;
+    nativeRange = resume.range;
     publish({
       status: "ready",
       direction: resume.direction,
@@ -629,6 +661,7 @@ export function createThreadView({
       rootId = undefined;
       cursor = undefined;
       pages = 0;
+      nativeRange = undefined;
       held = undefined;
     } else remote = visible(remote);
     remoteIds = new Set(remote.map((event) => event.id));
@@ -792,7 +825,7 @@ export function createThreadView({
       selectionRevision++;
       messageId = id;
       exact = true;
-      if (id !== rootId) selectedReply = true;
+      if (id !== rootId) selectedReply = id;
       targetStatus = "ready";
       publish(
         controller
@@ -865,6 +898,7 @@ export function createThreadView({
     const targetPages = replace ? Math.max(1, pages) : 1;
     let nextCursor = replace ? undefined : cursor;
     let nextPages = replace ? 0 : pages;
+    let reachedRange: ThreadRange;
     let fetched: readonly RelayEvent[] = [];
     let branchSelection: { revision: number; id: string } | undefined;
     // Repair retains already-verified presentation; only a new/unavailable
@@ -986,6 +1020,7 @@ export function createThreadView({
           rootUnavailable = true;
           cursor = undefined;
           pages = 0;
+          nativeRange = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1074,6 +1109,7 @@ export function createThreadView({
           rootUnavailable = true;
           cursor = undefined;
           pages = 0;
+          nativeRange = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1102,6 +1138,7 @@ export function createThreadView({
         // Only strict bounds prove exhaustion. Legacy short pages may be filtered
         // after LIMIT, so an empty continuation means merely no more returned.
         more = bounds ? bounds.hasMore : replies.length > 0;
+        if (bounds) reachedRange = bounds.cursor;
         if (nextPages === targetPages) range = { cursor: nextCursor };
         // Each older page commits as it lands, so a later failure retries
         // from the next page rather than the first.
@@ -1109,6 +1146,8 @@ export function createThreadView({
           if (!retain(union(remote, fetched))) return;
           cursor = nextCursor;
           pages = nextPages;
+          if (reachedRange !== undefined)
+            nativeRange = extendThreadRange(nativeRange, reachedRange);
         }
         if (!more) break;
       }
@@ -1136,6 +1175,11 @@ export function createThreadView({
       rootUnavailable = false;
       cursor = nextCursor;
       pages = nextPages;
+      if (reachedRange !== undefined)
+        nativeRange = extendThreadRange(
+          unreached ? undefined : nativeRange,
+          reachedRange,
+        );
       if (replace) readAt = startedAt;
       // While the stream is down (a drop mid-refresh ran stale() first) the
       // held replies stand; a view holding none, or a fill that gave them up,
@@ -1248,6 +1292,7 @@ export function createThreadView({
         // Pending local sends are the outbox's to show, not a resume's.
         replies: replies.filter((row) => !row.delivery),
         direction,
+        range: nativeRange,
         canLoadMore,
         limited,
       });
