@@ -2678,7 +2678,7 @@ function ThreadMessages({
   );
   const restoreNative = (id: string | undefined, offset?: number) => {
     if (!ordered || restoring.current) return;
-    if (!id || !view.placeAtReply || snapshot.direction !== "older") {
+    if (!id || !view.placeAtReply || !view.canPlaceAtReply?.()) {
       setArrangement(undefined);
       return;
     }

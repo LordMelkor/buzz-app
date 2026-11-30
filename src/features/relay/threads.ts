@@ -144,6 +144,7 @@ export type ThreadView = {
   loadMore(through?: () => number): Promise<void>;
   /** Change exact selection only when verified ancestry belongs to this thread. */
   retarget(messageId: string, signal: AbortSignal): Promise<ThreadRetarget>;
+  canPlaceAtReply?(): boolean;
   placeAtReply?(id: string, signal: AbortSignal): Promise<boolean>;
   loadNewer?(): Promise<void>;
   dispose(): void;
@@ -913,6 +914,8 @@ export function createThreadView({
     }
   }
 
+  const canPlaceAtReply = () => mode === "older";
+
   async function placeAtReply(id: string, signal: AbortSignal) {
     const target = remote.find(
       (event) =>
@@ -978,7 +981,7 @@ export function createThreadView({
       signal?.aborted ||
       !canAccess() ||
       !rootId ||
-      mode !== "older" ||
+      !canPlaceAtReply() ||
       subthreadId
     )
       return false;
@@ -1577,6 +1580,7 @@ export function createThreadView({
         };
       },
       retarget,
+      canPlaceAtReply,
       placeAtReply,
       async loadNewer() {
         if (placement?.upper && snapshot.status !== "error")
