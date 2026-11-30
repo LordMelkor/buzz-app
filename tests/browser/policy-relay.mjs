@@ -31,6 +31,7 @@ export function policyRelay({
   // A NIP-FI front-door refusal: every signed request gets the relay's exact
   // plain-text denial (buzz-auth `nip_fi/denial.rs`) until cleared.
   let refusal;
+  let omitBoundsFor;
   const presenceWaiters = [];
   report.presenceSnapshots = [];
   report.presencePublications = [];
@@ -205,6 +206,9 @@ export function policyRelay({
     /** With `only`, just the signed requests to those paths. */
     refuseSigned(status, body, only) {
       refusal = status ? { status, body, only } : undefined;
+    },
+    omitNextThreadBounds(rootId) {
+      omitBoundsFor = rootId;
     },
     async fetch(url, init) {
       const holdProfile = (result) =>
@@ -588,6 +592,14 @@ export function policyRelay({
           emptyRoster && filter.kinds?.includes(39002)
             ? []
             : answer(community, filter);
+        if (
+          omitBoundsFor &&
+          filter.thread_window &&
+          filter["#e"]?.includes(omitBoundsFor)
+        ) {
+          omitBoundsFor = undefined;
+          return Response.json(result.filter((event) => event.kind !== 39007));
+        }
         if (
           heldUnread &&
           filter.kinds?.includes(9) &&

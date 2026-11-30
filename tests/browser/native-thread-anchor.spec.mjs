@@ -314,6 +314,55 @@ test("an excluded Search reply lands at the reader top with its native neighbors
   await jumpToLatest(thread);
 });
 
+test("Try again keeps the reader in place after a newer page fails", async ({
+  page,
+  app,
+}, testInfo) => {
+  const thread = await openArrangedThread(page, app, (replies) => ({
+    arranged: [replies[60]],
+    direction: "ranked",
+    load: true,
+  }));
+  const { root, reader, replies, row } = thread;
+  await page.getByRole("button", { name: "Restore Buzz order" }).click();
+  (await signedPage(app, root, replies[60])).release();
+  await nativeNeighbors(thread, replies[60]);
+  await reader.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await settle(page, reader);
+  const { id, offset } = await pickedReply(reader, root.id);
+  const target = row({ id });
+  const retry = reader.getByRole("button", { name: "Try again" });
+
+  await reader.hover();
+  const queryStart = app.report.queries.length;
+  app.relay.omitNextThreadBounds(root.id);
+  await page.mouse.wheel(0, 100);
+  await expect
+    .poll(() =>
+      app.report.queries
+        .slice(queryStart)
+        .some(
+          ({ filter }) => filter.thread_window && filter["#e"]?.[0] === root.id,
+        ),
+    )
+    .toBe(true);
+  await expect(retry).toBeVisible();
+  await expect(target).toBeInViewport();
+  await retry.click();
+  (await signedPage(app, root, { id })).release();
+  await expect(retry).toHaveCount(0);
+  await expect(target).toBeInViewport();
+  await settle(page, reader);
+  const after = await replyPosition(target);
+  await testInfo.attach("retry-position", {
+    body: JSON.stringify({ id, before: offset, after }),
+    contentType: "application/json",
+  });
+  expect(Math.abs(after.offset - offset)).toBeLessThanOrEqual(0.5);
+});
+
 for (const position of ["top", "middle", "end"]) {
   test(`disable at ${position} keeps the picked reply through native restore`, async ({
     page,

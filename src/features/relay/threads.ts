@@ -42,7 +42,7 @@ const compare = (a: ThreadCursor, b: ThreadCursor) =>
 
 // Undefined is an unread range; null means the relay proved exhaustion.
 type ThreadRange = ThreadCursor | null | undefined;
-type ThreadRefresh = { established: boolean; preserveAnchor: boolean };
+type ThreadRefresh = { established?: boolean; latest?: boolean };
 
 function withinThreadRange(range: ThreadRange, seconds: number, id: string) {
   return (
@@ -130,6 +130,7 @@ export type ThreadView = {
     messageId: string;
     sourceThreadId?: string | undefined;
   }): Promise<void>;
+  refreshLatest?(): Promise<void>;
   /** Reads older replies; with `through`, keeps paging in this one read until
    * a reply at or before the time it returns is loaded. */
   loadMore(through?: () => number): Promise<void>;
@@ -262,12 +263,21 @@ export function createThreadView({
   let cursor: ThreadCursor | undefined;
   let pages = 0;
   let nativeRange: ThreadRange;
-  let anchorUpper: ThreadCursor | undefined;
-  let anchorResume: ThreadResume | "keep" | undefined = "keep";
-  let placedSelection: number | undefined;
-  const inNativeRange = (seconds: number, id: string) =>
-    withinThreadRange(nativeRange, seconds, id) &&
-    (!anchorUpper || afterUpperBound({ created_at: seconds, id }, anchorUpper));
+  // The revision still owns the placement when newer paging reaches the tail.
+  let placement:
+    | {
+        revision: number;
+        upper: ThreadCursor | undefined;
+        resume: ThreadResume | "keep" | undefined;
+      }
+    | undefined;
+  const inNativeRange = (seconds: number, id: string) => {
+    const upper = placement?.upper;
+    return (
+      withinThreadRange(nativeRange, seconds, id) &&
+      (!upper || afterUpperBound({ created_at: seconds, id }, upper))
+    );
+  };
   const isReply = (event: RelayEvent) =>
     !AUX.has(event.kind) &&
     event.id !== rootId &&
@@ -308,7 +318,7 @@ export function createThreadView({
    * after it: `true`, or the frontier to read to. */
   let older: (() => number) | boolean = false;
   /** The read that failed transiently, which session recovery retries. */
-  let failed: "refresh" | "anchor" | "older" | undefined;
+  let failed: "refresh" | "latest" | "older" | undefined;
   /** The read running is one for a missing parent, or `null` once the relay
    * rejected one: no other follows. See `advance`. */
   let seek: AbortController | null | undefined;
@@ -545,9 +555,9 @@ export function createThreadView({
       nextReplies = nextReplies.filter(
         (row) =>
           inNativeRange(row.createdAt, row.id) ||
-          (placedSelection !== selectionRevision &&
+          (placement?.revision !== selectionRevision &&
             (row.id === target?.id || row.id === selectedReply)) ||
-          (!anchorUpper && deliveries.has(row.id)),
+          (!placement?.upper && deliveries.has(row.id)),
       );
     }
     let nextRoot = !rootUnavailable
@@ -575,7 +585,7 @@ export function createThreadView({
       root: nextRoot,
       replies,
       loaded,
-      anchored: anchorUpper !== undefined,
+      anchored: placement?.upper !== undefined,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
     });
@@ -593,9 +603,7 @@ export function createThreadView({
       cursor = undefined;
       pages = 0;
       nativeRange = undefined;
-      anchorUpper = undefined;
-      anchorResume = "keep";
-      placedSelection = undefined;
+      placement = undefined;
       again = undefined;
       older = false;
       failed = undefined;
@@ -691,7 +699,7 @@ export function createThreadView({
     failed = undefined;
     staged = [];
     shown = undefined;
-    anchorResume = "keep";
+    if (placement) placement.resume = "keep";
     if (exact) targetStatus = "loading";
     if (clear || !canAccess()) {
       remote = [];
@@ -700,8 +708,7 @@ export function createThreadView({
       cursor = undefined;
       pages = 0;
       nativeRange = undefined;
-      anchorUpper = undefined;
-      placedSelection = undefined;
+      placement = undefined;
       held = undefined;
     } else remote = visible(remote);
     remoteIds = new Set(remote.map((event) => event.id));
@@ -901,7 +908,7 @@ export function createThreadView({
       index >= 0 &&
       inNativeRange(target.created_at, id) &&
       (index > 0 || nativeRange === null) &&
-      (index < snapshot.replies.length - 1 || !anchorUpper)
+      (index < snapshot.replies.length - 1 || !placement?.upper)
     )
       return true;
     return readAndPlace(target, signal);
@@ -911,21 +918,27 @@ export function createThreadView({
     landing: Awaited<ReturnType<typeof readThreadAnchor>>,
     extending: boolean,
   ) {
-    if (!extending && !anchorUpper && landing.upper)
-      anchorResume = thread.resume();
-    anchorUpper = landing.upper;
-    if (!anchorUpper) anchorResume = "keep";
-    if (extending) {
+    if (extending && placement) {
+      placement.upper = landing.upper;
+      if (!landing.upper) placement.resume = "keep";
       publish();
       return;
     }
+    placement = {
+      revision: selectionRevision,
+      upper: landing.upper,
+      resume: landing.upper
+        ? placement?.upper
+          ? placement.resume
+          : thread.resume()
+        : "keep",
+    };
     controller?.abort();
     controller = undefined;
     staged = [];
     older = false;
     again = undefined;
     failed = undefined;
-    placedSelection = selectionRevision;
     nativeRange = landing.lower;
     cursor = landing.lower ?? undefined;
     pages = landing.pages;
@@ -964,7 +977,7 @@ export function createThreadView({
       !disposed &&
       !requestSignal.aborted &&
       selectionController === owned &&
-      (!extending || anchorUpper === target) &&
+      (!extending || placement?.upper === target) &&
       canAccess();
     try {
       const landing = await readThreadAnchor(
@@ -991,7 +1004,13 @@ export function createThreadView({
         return false;
       commitPlacement(landing, extending);
       return true;
-    } catch {
+    } catch (error) {
+      if (extending && active())
+        publishStatus({
+          status: "error",
+          error: String(error),
+          readKind: undefined,
+        });
       return false;
     } finally {
       owned.abort();
@@ -1022,8 +1041,7 @@ export function createThreadView({
       if (replace)
         again = {
           established: established || again?.established === true,
-          preserveAnchor:
-            refresh?.preserveAnchor === true && again?.preserveAnchor !== false,
+          latest: refresh?.latest === true || again?.latest === true,
         };
       else older = through ?? (older || true);
       return;
@@ -1051,9 +1069,9 @@ export function createThreadView({
     if (established) dropped = false;
     const active = () =>
       !disposed && !owned.signal.aborted && controller === owned;
+    const anchorUpper = placement?.upper;
     const fromAnchor = replace && anchorUpper !== undefined;
-    const repairUpper =
-      fromAnchor && refresh?.preserveAnchor ? anchorUpper : undefined;
+    const repairUpper = replace && !refresh?.latest ? anchorUpper : undefined;
     const repairLower = repairUpper ? nativeRange : undefined;
     const targetPages = replace && !fromAnchor ? Math.max(1, pages) : 1;
     let nextCursor = replace ? repairUpper : cursor;
@@ -1187,9 +1205,7 @@ export function createThreadView({
           cursor = undefined;
           pages = 0;
           nativeRange = undefined;
-          anchorUpper = undefined;
-          anchorResume = "keep";
-          placedSelection = undefined;
+          placement = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1276,9 +1292,7 @@ export function createThreadView({
           cursor = undefined;
           pages = 0;
           nativeRange = undefined;
-          anchorUpper = undefined;
-          anchorResume = "keep";
-          placedSelection = undefined;
+          placement = undefined;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
@@ -1349,11 +1363,7 @@ export function createThreadView({
       if (!repairUpper) {
         cursor = nextCursor;
         pages = nextPages;
-        if (replace) {
-          anchorUpper = undefined;
-          anchorResume = "keep";
-          placedSelection = undefined;
-        }
+        if (replace) placement = undefined;
         if (reachedRange !== undefined)
           nativeRange = extendThreadRange(
             unreached || fromAnchor ? undefined : nativeRange,
@@ -1396,7 +1406,7 @@ export function createThreadView({
             ? transientStatus(error.status)
             : isRetryableRead(error))
         ) {
-          failed = repairUpper ? "anchor" : replace ? "refresh" : "older";
+          failed = refresh?.latest ? "latest" : replace ? "refresh" : "older";
           // The page a person asked for is still wanted once this recovers,
           // to the frontier asked for last.
           if (!replace && !sought && typeof older !== "function")
@@ -1469,7 +1479,7 @@ export function createThreadView({
         !direction
       )
         return undefined;
-      if (anchorUpper) return anchorResume;
+      if (placement?.upper) return placement.resume;
       return Object.freeze({
         root,
         // Pending local sends are the outbox's to show, not a resume's.
@@ -1507,7 +1517,7 @@ export function createThreadView({
         !controller &&
         snapshot.status === "ready";
       liveAtDrop = false;
-      if (!live) return run(true, { established: true, preserveAnchor: true });
+      if (!live) return run(true, { established: true });
       dropped = false;
       held = undefined;
       return Promise.resolve();
@@ -1527,8 +1537,7 @@ export function createThreadView({
      * which a view the stream dropped answers with its establishment refresh. */
     retry(timed?: boolean) {
       if (!failed || (dropped && !timed)) return;
-      if (failed === "anchor")
-        return void run(true, { established: false, preserveAnchor: true });
+      if (failed === "latest") return void run(true, { latest: true });
       if (failed === "refresh") return void run(true);
       failed = undefined;
       advance();
@@ -1551,15 +1560,20 @@ export function createThreadView({
       retarget,
       placeAtReply,
       async loadNewer() {
-        if (anchorUpper) await readAndPlace(anchorUpper);
+        if (placement?.upper && snapshot.status !== "error")
+          await readAndPlace(placement.upper);
       },
       refresh(selection?: Parameters<ThreadView["refresh"]>[0]) {
-        if (anchorUpper) selectionController?.abort();
+        if (placement?.upper) selectionController?.abort();
         if (subthreadId && !branchOpening) {
           branchOpening = selection ?? { messageId };
           messageId = branchOpening.messageId;
         }
         return run(true);
+      },
+      refreshLatest() {
+        if (placement?.upper) selectionController?.abort();
+        return run(true, { latest: true });
       },
       loadMore: more,
       dispose() {

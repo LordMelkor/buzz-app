@@ -1291,39 +1291,64 @@ it("reopens at the newest page after closing from a deep native placement", asyn
   } finally {
     release();
     await repair;
-    reopened.dispose();
   }
+
+  expect(
+    await reopened.placeAtReply?.(target.id, new AbortController().signal),
+  ).toBe(true);
+  const anchored = ids(reopened);
+  await reopened.refresh();
+  expect(ids(reopened)).toEqual(anchored);
+  await reopened.refreshLatest?.();
+  expect(ids(reopened)).toEqual(latest);
+  reopened.dispose();
 });
 
-it("revalidates a stale anchored window across continuous replay", async () => {
-  const history = Array.from({ length: 140 }, (_, index) => at(index + 1));
-  const target = history[80];
-  const oldest = history[6];
-  const newest = history.at(-1);
-  assert.exists(target);
-  assert.exists(oldest);
-  assert.exists(newest);
-  const edit = signed(author, {
-    kind: 40003,
-    content: "Recovered edit",
-    created_at: 2000,
-    tags: [["e", oldest.id]],
-  });
+it("repairs both edges of an aged deep window after interrupted replay and reopens at latest", async () => {
+  const history = Array<RelayEvent | undefined>(2700);
+  const replyAt = (index: number) => (history[index] ??= at(index + 1));
+  const page = (start: number, end: number) =>
+    Array.from({ length: end - start }, (_, index) => replyAt(start + index));
+  const target = replyAt(80);
+  const oldest = replyAt(6);
+  const newest = replyAt(history.length - 1);
+  const latest = page(history.length - 10, history.length).map((row) => row.id);
+  const edits = ["Queued repair edit", "Reconnected edit"].map(
+    (content, index) =>
+      signed(author, {
+        kind: 40003,
+        content,
+        created_at: 28_000 + index,
+        tags: [["e", oldest.id]],
+      }),
+  );
   let now = Date.now();
   let reconnecting = false;
+  let repairs = 0;
   let request!: () => void;
   let release!: () => void;
   const requested = new Promise<void>((resolve) => (request = resolve));
   const held = new Promise<void>((resolve) => (release = resolve));
-  const serve = serving(history);
   const h = await setup(
     async (filter) => {
-      if (filter.ids?.includes(target.id)) return [target];
-      const rows = serve(filter);
-      if (!reconnecting || !filter.thread_window) return rows;
-      request();
-      await held;
-      return rows.some((row) => row.id === oldest.id) ? [...rows, edit] : rows;
+      if (filter.ids) return [filter.ids.includes(target.id) ? target : root];
+      if (filter.thread_cursor !== undefined) {
+        const start = filter.thread_cursor / 10;
+        return page(start, Math.min(start + filter.limit, history.length));
+      }
+      if (!filter.thread_window) return [];
+      const end =
+        filter.until === undefined ? history.length : filter.until / 10 - 1;
+      const start = Math.max(0, end - filter.limit);
+      const rows = page(start, end).reverse();
+      if (reconnecting) {
+        if (filter.until === replyAt(132).created_at) repairs++;
+        request();
+        await held;
+        const edit = edits[repairs - 2];
+        if (edit && rows.some((row) => row.id === oldest.id)) rows.push(edit);
+      }
+      return [...rows, bounds(filter, start ? cursorOf(replyAt(start)) : null)];
     },
     () => now,
   );
@@ -1338,9 +1363,12 @@ it("revalidates a stale anchored window across continuous replay", async () => {
   expect(
     await view.placeAtReply?.(target.id, new AbortController().signal),
   ).toBe(true);
-  await view.loadMore();
   const ids = () => view.snapshot().replies.map((row) => row.id);
-  const anchored = history.slice(6, 106).map((row) => row.id);
+  expect(ids()).toEqual(page(56, 106).map((row) => row.id));
+  await view.loadMore();
+  expect(ids()).toEqual(page(6, 106).map((row) => row.id));
+  await view.loadNewer?.();
+  const anchored = page(6, 132).map((row) => row.id);
   expect(ids()).toEqual(anchored);
 
   const whenReplies = (
@@ -1353,9 +1381,11 @@ it("revalidates a stale anchored window across continuous replay", async () => {
         resolve();
       });
     });
-  const settled = whenReplies((rows) =>
-    rows.some((row) => row.content === edit.content || row.id === newest.id),
-  );
+  const repaired = (edit: string) =>
+    whenReplies((rows) =>
+      rows.some((row) => row.content === edit || row.id === newest.id),
+    );
+  const queuedRepair = repaired("Queued repair edit");
   now += RESUME_READ_AGE + 1;
   reconnecting = true;
   h.traffic.state({ status: "retrying", routes: [] });
@@ -1364,19 +1394,36 @@ it("revalidates a stale anchored window across continuous replay", async () => {
   try {
     await requested;
     expect(ids()).toEqual(anchored);
+    h.traffic.state({ status: "retrying", routes: [] });
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel, undefined, [channel]);
+    h.traffic.state({ status: "retrying", routes: [] });
   } finally {
     release();
   }
-  await settled;
+  await queuedRepair;
   expect(ids()).toEqual(anchored);
-  expect(view.snapshot().replies[0]?.content).toBe(edit.content);
-  const older = whenReplies((rows) => rows[0]?.id === history[0]?.id);
+  expect(view.snapshot().replies[0]?.content).toBe("Queued repair edit");
+  expect(repairs).toBe(2);
+
+  const reconnectRepair = repaired("Reconnected edit");
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel, undefined, [channel]);
+  await reconnectRepair;
+  expect(ids()).toEqual(anchored);
+  expect(view.snapshot().replies[0]?.content).toBe("Reconnected edit");
+  expect(repairs).toBe(3);
+
+  const older = whenReplies((rows) => rows[0]?.id === replyAt(0).id);
   await view.loadMore();
   await older;
-  expect(ids()).toEqual(history.slice(0, 106).map((row) => row.id));
-  await view.refresh();
-  expect(ids()).toEqual(history.slice(130).map((row) => row.id));
+  expect(ids()).toEqual(page(0, 132).map((row) => row.id));
   view.dispose();
+
+  const reopened = h.session.thread(channel, root.id);
+  expect(reopened.snapshot().status).toBe("ready");
+  expect(reopened.snapshot().replies.map((row) => row.id)).toEqual(latest);
+  reopened.dispose();
 });
 
 it("keeps an unselected Search hit out of native history until paging reaches it", async () => {
