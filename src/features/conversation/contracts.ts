@@ -238,6 +238,14 @@ export type ComposerAccessoryProps = Readonly<{
   openThread?: (() => boolean) | undefined;
   /** Return keyboard focus to a stable host control when a focused accessory retires. */
   onFocusedRemoval?: (() => void) | undefined;
+  /** Reader placement only. Chronological replies available in this reader. */
+  loaded?: readonly ChannelMessage[] | undefined;
+  /** Reader placement only. An empty list filters out all replies; null restores Buzz order. */
+  arrange?:
+    | ((ids: readonly string[] | null, options?: { hold?: string }) => boolean)
+    | undefined;
+  /** Whether this contribution's arrangement is displayed. */
+  arranged?: boolean | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
   /** False after contribution removal or the originating composer retires.
@@ -248,7 +256,7 @@ export type ComposerAccessoryProps = Readonly<{
 export type ComposerAccessory = Readonly<{
   /** Defaults to the composer. Message accessories sit beside reactions;
    * response accessories occupy an incoming row after the triggering message. */
-  placement?: "composer" | "message" | "response";
+  placement?: "composer" | "message" | "response" | "reader";
   /** Opt into decorating the message summary; only the first ordered owner wins. */
   decoratesMessageSummary?: boolean;
   id: string;

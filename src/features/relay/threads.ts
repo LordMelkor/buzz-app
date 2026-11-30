@@ -56,6 +56,7 @@ export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
   replies: readonly ChannelMessage[];
+  loaded?: readonly ChannelMessage[];
   error: string | undefined;
   /** Continuation is possible, not a claim about total thread size or exhaustion. */
   canLoadMore: boolean;
@@ -449,7 +450,9 @@ export function createThreadView({
       return next;
     };
     const sourceRows = shareMessageRows(
-      snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
+      snapshot.root
+        ? [snapshot.root, ...(snapshot.loaded ?? snapshot.replies)]
+        : (snapshot.loaded ?? snapshot.replies),
       foldMessages(
         channelId,
         relayAuthor,
@@ -500,15 +503,22 @@ export function createThreadView({
     const readable = rows.filter(
       (row) => !exact || row.id !== messageId || targetStatus === "ready",
     );
-    let nextReplies = readable
+    const foldedReplies = readable
       .filter(
         (row) =>
           row.id !== displayedRoot &&
           (!rootUnavailable || row.id === messageId),
       )
       .sort(compareMessages);
-    for (const row of nextReplies)
+    for (const row of foldedReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
+    const previousLoaded = snapshot.loaded ?? snapshot.replies;
+    const loaded =
+      previousLoaded.length === foldedReplies.length &&
+      previousLoaded.every((row, index) => row === foldedReplies[index])
+        ? previousLoaded
+        : Object.freeze(foldedReplies);
+    let nextReplies = [...loaded];
     if (mode !== "legacy" && !subthreadId) {
       nextReplies = nextReplies.filter(
         (row) =>
@@ -542,6 +552,7 @@ export function createThreadView({
       ...patch,
       root: nextRoot,
       replies,
+      loaded,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
     });

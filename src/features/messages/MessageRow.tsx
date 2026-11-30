@@ -2,6 +2,7 @@ import { snapshotAttachments } from "../relay/forwarded-message";
 import { ForwardedMessage } from "./ForwardedMessage";
 import { requestWork, isSettledWork } from "../agents/request-work";
 import { ActivityDisclosure } from "./ActivityDisclosure";
+import { ActivityGroupActions } from "./ActivityGroupActions";
 import { ActivityOutcome } from "./ActivityOutcome";
 import { AgentResponsePreview } from "./AgentResponsePreview";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
@@ -156,6 +157,7 @@ export type MessageRowProps = {
   /** Narrow previews use the available width without opposite-avatar clearance. */
   fullWidth?: boolean;
   recordedActivity?: ActivityRowPresentation | undefined;
+  stop?: import("./activity-presentation").ActivityPresentation | undefined;
   representedAgents?: readonly string[] | undefined;
   repliedAgents?: readonly string[] | undefined;
   stoppedRequest?: ChannelMessage | undefined;
@@ -2210,6 +2212,16 @@ function AgentsMessageRow(props: MessageRowProps & { failure?: boolean }) {
                 )}
                 {!open && row.edited && <EditedMarker />}
               </Collapsible.Trigger>
+              {session && props.stop && (
+                <ActivityGroupActions
+                  session={session}
+                  group={props.stop}
+                  profiles={directory.profiles}
+                  returnFocus={trigger}
+                  active
+                  stopOnly
+                />
+              )}
               <Collapsible.Panel
                 className={`${styles.audiencePanel} ${styles.audienceBody}`}
                 inert={!open || undefined}

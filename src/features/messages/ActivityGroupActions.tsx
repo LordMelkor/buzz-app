@@ -1,4 +1,5 @@
 import { useChannelIdentityNames } from "../identity-names/react";
+import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import type { MessageLinkOrigin } from "./MessageRow";
 import {
   useCallback,
@@ -37,10 +38,12 @@ export function ActivityGroupActions({
   canOpen,
   returnFocus,
   active,
+  stopOnly,
 }: {
   returnFocus: RefObject<HTMLButtonElement | null>;
   /** False while the history is collapsed; a pending stop keeps tracking. */
   active: boolean;
+  stopOnly?: boolean;
   session: RelaySession;
   group: ActivityPresentation;
   profiles: ReadonlyMap<string, Profile>;
@@ -112,6 +115,17 @@ export function ActivityGroupActions({
     return control ? [{ control, agent: entry.agent }] : [];
   });
   const { pending, stop } = useWorkStops(controls.map((row) => row.control));
+  useActivityTypingReplacement(
+    {
+      session,
+      channelId,
+      threadRootId: latest.threadRootId,
+      pubkey: latest.authorId,
+      requestId,
+    },
+    !!requestId,
+    stopOnly ? controls.map(({ agent }) => agent) : group.presentedParticipants,
+  );
   stopping.current = pending.size > 0;
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -146,6 +160,7 @@ export function ActivityGroupActions({
       {work
         .filter(
           (entry) =>
+            !stopOnly &&
             entry.lifecycle &&
             entry.state === "error" &&
             !entry.dismissed &&

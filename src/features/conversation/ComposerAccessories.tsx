@@ -14,13 +14,25 @@ import type {
 } from "./contracts";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 
+type ReaderArrangement = {
+  owner: object | undefined;
+  set(
+    owner: object,
+    ...args: Parameters<NonNullable<ComposerAccessoryProps["arrange"]>>
+  ): boolean;
+};
+
 export function ComposerAccessories({
   registry,
   placement,
+  className,
+  readerArrangement,
   ...props
 }: ComposerAccessoryProps & {
   registry: ContributionReader<ComposerAccessory>;
   placement?: ComposerAccessory["placement"];
+  className?: string | undefined;
+  readerArrangement?: ReaderArrangement | undefined;
 }) {
   const entries = useSyncExternalStore(
     registry.subscribe,
@@ -42,7 +54,8 @@ export function ComposerAccessories({
   const decorator = props.renderMessageSummary
     ? ordered.find((entry) => entry.decoratesMessageSummary)
     : undefined;
-  return (
+  if (placement === "reader" && !ordered.length) return null;
+  const accessories = (
     <>
       {!decorator && props.renderMessageSummary?.()}
       {ordered.map((entry) => (
@@ -58,6 +71,7 @@ export function ComposerAccessories({
           <OwnedAccessory
             entry={entry}
             registry={registry}
+            readerArrangement={readerArrangement}
             {...props}
             renderMessageSummary={
               entry === decorator ? props.renderMessageSummary : undefined
@@ -67,23 +81,34 @@ export function ComposerAccessories({
       ))}
     </>
   );
+  return className ? (
+    <div className={className}>{accessories}</div>
+  ) : (
+    accessories
+  );
 }
 const OwnedAccessory = memo(function OwnedAccessory({
   entry,
   registry,
+  readerArrangement,
   ...props
 }: ComposerAccessoryProps & {
   entry: Contribution<ComposerAccessory>;
+  readerArrangement: ReaderArrangement | undefined;
   registry: ContributionReader<ComposerAccessory>;
 }) {
-  const current = useRef(props);
+  const current = useRef({ ...props, readerArrangement });
   useLayoutEffect(() => {
-    current.current = props;
+    current.current = { ...props, readerArrangement };
   });
   const canOpenThread = !!props.openThread;
+  const canArrange = !!readerArrangement;
   const [commands, setCommands] =
     useState<
-      Pick<ComposerAccessoryProps, "open" | "openThread" | "onFocusedRemoval">
+      Pick<
+        ComposerAccessoryProps,
+        "open" | "openThread" | "onFocusedRemoval" | "arrange"
+      >
     >();
   useLayoutEffect(() => {
     let live = true;
@@ -93,6 +118,11 @@ const OwnedAccessory = memo(function OwnedAccessory({
       registry.snapshot().includes(entry) &&
       current.current.session === session;
     setCommands({
+      arrange: canArrange
+        ? (...args) =>
+            active() &&
+            (current.current.readerArrangement?.set(entry, ...args) ?? false)
+        : undefined,
       open: (target) => active() && current.current.open(target),
       onFocusedRemoval: () => {
         if (active()) current.current.onFocusedRemoval?.();
@@ -104,7 +134,7 @@ const OwnedAccessory = memo(function OwnedAccessory({
     return () => {
       live = false;
     };
-  }, [entry, registry, props.session, canOpenThread]);
+  }, [entry, registry, props.session, canOpenThread, canArrange]);
   // Availability is read during render, so it follows this render's host;
   // dispatch goes through the committed one. Both end when this mount retires.
   const retired = useRef(false);
@@ -124,7 +154,14 @@ const OwnedAccessory = memo(function OwnedAccessory({
   );
   const Accessory = entry.component;
   return commands ? (
-    <Accessory {...props} {...commands} canOpen={canOpen} />
+    <Accessory
+      {...props}
+      {...commands}
+      canOpen={canOpen}
+      arranged={
+        readerArrangement ? readerArrangement.owner === entry : undefined
+      }
+    />
   ) : (
     (props.renderMessageSummary?.() ?? null)
   );
