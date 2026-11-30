@@ -575,6 +575,17 @@ export function createThreadView({
             (row.id === target?.id || row.id === selectedReply)) ||
           (!placement?.upper && deliveries.has(row.id)),
       );
+      if (placement?.upper && deliveries.size) {
+        const listed = new Set(nextReplies.map((row) => row.id));
+        nextReplies = loaded.filter((row) => {
+          if (listed.has(row.id)) return true;
+          const parent = row.replyParentId;
+          if (!parent || !listed.has(parent) || !deliveries.has(row.id))
+            return false;
+          listed.add(row.id);
+          return true;
+        });
+      }
     }
     let nextRoot = !rootUnavailable
       ? readable.find((row) => row.id === displayedRoot)
@@ -929,7 +940,11 @@ export function createThreadView({
       index >= 0 &&
       inNativeRange(target.created_at, id) &&
       (index > 0 || nativeRange === null) &&
-      (index < snapshot.replies.length - 1 || !placement?.upper)
+      (!placement?.upper ||
+        snapshot.replies.some(
+          (row, position) =>
+            position > index && inNativeRange(row.createdAt, row.id),
+        ))
     )
       return true;
     return readAndPlace(target, signal);
