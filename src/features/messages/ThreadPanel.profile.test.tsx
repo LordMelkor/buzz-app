@@ -15,7 +15,6 @@ import {
   workload,
 } from "../relay/thread-profile-fixture";
 import type { RelaySession } from "../relay/session";
-import type { ThreadView } from "../relay/threads";
 
 // Isolate thread acquisition from composer emoji demand and DOM reading dwell.
 // Actual React effects, ThreadPanel, MessageRow, session and HTTP verification run.
@@ -39,7 +38,7 @@ function mount(session: RelaySession, channelId: string, messageId: string) {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  let view: ThreadView | undefined;
+  let view: ReturnType<RelaySession["thread"]> | undefined;
   // A reopened thread is ready at once and reads in the background.
   const reads = new Set<Promise<void>>();
   const track = (read: Promise<void>) => {

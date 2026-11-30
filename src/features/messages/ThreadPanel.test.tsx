@@ -18,6 +18,7 @@ import { ThreadPanel, type ThreadPanelProps } from "./ThreadPanel";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import { selectNewestMessage } from "./message-selection";
 import type { MessageRowProps } from "./MessageRow";
+import { DayDivider } from "./MessageTimestamp";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
 import { createRelaySession, type RelaySession } from "../relay/session";
@@ -58,6 +59,7 @@ vi.mock("../relay/react", () => {
 vi.mock("./MessageRow", () => ({
   MessageRow: ({
     row,
+    day,
     scope,
     retry,
     onReply,
@@ -65,6 +67,7 @@ vi.mock("./MessageRow", () => ({
     onMediaPlayback,
   }: MessageRowProps) => (
     <article data-message-id={row.id} data-scope={scope}>
+      {day && <DayDivider createdAt={row.createdAt} />}
       <span>{row.content}</span>
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
@@ -1014,7 +1017,10 @@ it("leaves a sibling reply it hides unread while a DM reply's original is unavai
   expect(unread.attention(dm, target.id).unread).toBe(false);
   expect(unread.attention(dm, sibling.id).unread).toBe(true);
 });
-function unreadReplies(h: ReturnType<typeof messagesHarness>) {
+function unreadReplies(
+  h: ReturnType<typeof messagesHarness>,
+  belowViewport?: string,
+) {
   const reply = (name: string, createdAt: number): ChannelMessage => ({
     ...row,
     id: name,
@@ -1044,7 +1050,9 @@ function unreadReplies(h: ReturnType<typeof messagesHarness>) {
         0,
         this.hasAttribute("data-new-messages-boundary")
           ? 300 - this.scrollTop
-          : 0,
+          : belowViewport && this.dataset.messageId === belowViewport
+            ? 800
+            : 0,
         500,
         20,
       );
@@ -2715,6 +2723,78 @@ it.each([
     expect(!!screen.queryByRole("button", { name: "Join" })).toBe(joinable);
   },
 );
+
+it("keeps chronological cues out of a one-reply ranked list", async () => {
+  const h = messagesHarness();
+  const { reply, unread } = unreadReplies(h, "Top reply");
+  const ranked = reply("Top reply", row.createdAt + 86_400);
+  h.snapshot.replies = [ranked];
+  unread.add(ranked.id);
+  const context = new Context();
+  const runtime = new PluginRuntime(context, async () => ({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerAccessory({
+        id: "reader-control",
+        title: "Reader control",
+        placement: "reader",
+        component: ({ arrange }) => (
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                arrange?.({ ids: [ranked.id], direction: "ascending" })
+              }
+            >
+              Oldest
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                arrange?.({ ids: [ranked.id], direction: "ranked" })
+              }
+            >
+              Top
+            </button>
+          </>
+        ),
+      });
+    },
+  }));
+  onTestFinished(async () => {
+    await runtime.dispose();
+    await context.fiber.dispose();
+  });
+  Object.assign(h.props, { extensions: new ConversationService(context) });
+  h.render();
+  await act(async () => {
+    runtime.reconcile([
+      {
+        manifest: { id: "test.reader", name: "Reader fixture", apiVersion: 1 },
+        enabled: true,
+        source: "external",
+        revision: "one",
+        previous: null,
+        reloadable: true,
+        error: null,
+      },
+    ]);
+  });
+  const divider = () => h.element.querySelector("ol [data-day]");
+  const unreadLine = () =>
+    screen.queryByRole("separator", { name: "New messages" });
+  const jump = () => screen.queryByRole("button", { name: "Jump to latest" });
+  fireEvent.click(await screen.findByRole("button", { name: "Oldest" }));
+  expect(divider()).toBeInTheDocument();
+  expect(unreadLine()).toBeVisible();
+  expect(jump()).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Top" }));
+  expect(within(h.element).getByText(ranked.content)).toBeVisible();
+  expect(divider()).toBeNull();
+  expect(unreadLine()).toBeNull();
+  expect(jump()).toBeNull();
+});
 
 it("keeps a reader accessory while archiving replaces the composer", async () => {
   const h = messagesHarness();

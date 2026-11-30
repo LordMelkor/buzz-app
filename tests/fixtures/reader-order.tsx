@@ -1,25 +1,61 @@
-import type { ComposerAccessoryProps } from "../../src/features/conversation/contracts";
+import type {
+  ComposerAccessoryProps,
+  ReaderList,
+} from "../../src/features/conversation/contracts";
 import type { BundledPlugin } from "../../src/plugins/manager";
 
 declare global {
   interface Window {
-    fixtureReaderOrder?: { rootId: string; ids: string[] };
+    fixtureReaderOrder?: {
+      rootId: string;
+      ids: string[];
+      direction: ReaderList["direction"];
+      load?: boolean;
+    };
   }
 }
 
-function ReaderOrderControl({ threadRootId, arrange }: ComposerAccessoryProps) {
+function ReaderOrderControl({
+  threadRootId,
+  arrange,
+  arranged,
+  session,
+  channelId,
+}: ComposerAccessoryProps) {
   if (!arrange || threadRootId !== window.fixtureReaderOrder?.rootId)
     return null;
   return (
-    <button
-      type="button"
-      onClick={() => {
-        const request = window.fixtureReaderOrder;
-        if (request && request.rootId === threadRootId) arrange(request.ids);
-      }}
-    >
-      Apply reader order
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={async () => {
+          const request = window.fixtureReaderOrder;
+          if (!request || request.rootId !== threadRootId) return;
+          if (request.load)
+            await session.read([
+              {
+                kinds: [9, 40002],
+                "#h": [channelId],
+                ids: request.ids,
+                limit: request.ids.length,
+              },
+            ]);
+          arrange(request);
+        }}
+      >
+        Apply reader order
+      </button>
+      {arranged && (
+        <button
+          type="button"
+          onClick={() =>
+            arrange(null, { hold: window.fixtureReaderOrder?.ids[0] })
+          }
+        >
+          Restore Buzz order
+        </button>
+      )}
+    </>
   );
 }
 

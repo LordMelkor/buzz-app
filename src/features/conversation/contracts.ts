@@ -211,6 +211,11 @@ export type MessageSummaryActivity = Readonly<{
   label: string;
   ref: Ref<HTMLButtonElement>;
 }>;
+export type ReaderList = Readonly<{
+  ids: readonly string[];
+  direction: "ascending" | "descending" | "ranked";
+}>;
+
 export type ComposerAccessoryProps = Readonly<{
   session: RelaySession;
   scope: string;
@@ -242,7 +247,7 @@ export type ComposerAccessoryProps = Readonly<{
   loaded?: readonly ChannelMessage[] | undefined;
   /** Reader placement only. An empty list filters out all replies; null restores Buzz order. */
   arrange?:
-    | ((ids: readonly string[] | null, options?: { hold?: string }) => boolean)
+    | ((list: ReaderList | null, options?: { hold?: string }) => boolean)
     | undefined;
   /** Whether this contribution's arrangement is displayed. */
   arranged?: boolean | undefined;
