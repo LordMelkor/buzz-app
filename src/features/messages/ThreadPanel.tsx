@@ -185,6 +185,7 @@ const THREAD_FAILED = "This thread didn’t load.";
  * them while an older page loads or has failed. A refresh may replace the
  * rows, and a view over its memory limit or missing its root has dropped them. */
 function countsArrivals(snapshot: ThreadSnapshot) {
+  if (snapshot.anchored) return false;
   if (snapshot.direction !== "older")
     return snapshot.status === "ready" && !snapshot.canLoadMore;
   if (snapshot.resumed) return false;
