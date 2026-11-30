@@ -902,7 +902,7 @@ test("exact link into 1000-reply thread matches channel-link loading, start plac
   }
 });
 
-test("queued newer page behind background refresh holds the top visible reply at the 500-row eviction cap", async ({
+test("queued newer page behind background refresh holds the top visible reply at the 2,500-row eviction cap", async ({
   page,
 }) => {
   const server = await startMessagesServer();
@@ -910,7 +910,7 @@ test("queued newer page behind background refresh holds the top visible reply at
   try {
     const port = server.httpServer.address().port;
     await page.goto(
-      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=1000&exactReply=342`,
+      `http://127.0.0.1:${port}/tests/fixtures/messages.html?threadWindow=1&replyCount=3000&exactReply=342`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
     const rows = history.locator("ol [data-message-id]");
@@ -919,14 +919,14 @@ test("queued newer page behind background refresh holds the top visible reply at
     ).toBeInViewport();
     await expect(rows).toHaveCount(50);
 
-    for (let step = 0; step < 9; step++) {
+    for (let step = 0; step < 49; step++) {
       const targetCount = (step + 2) * 50;
       await demandEdge(page, history, "newer");
       await expect(rows).toHaveCount(targetCount);
     }
-    await expect(rows).toHaveCount(500);
+    await expect(rows).toHaveCount(2500);
     await expect(
-      history.getByText("Thread reply 817", { exact: true }),
+      history.getByText("Thread reply 2817", { exact: true }),
     ).toBeAttached();
 
     const anchor = await history.evaluate((el) => {
@@ -964,12 +964,12 @@ test("queued newer page behind background refresh holds the top visible reply at
     await page.evaluate(() => window.messagesFixture.releaseReconnectRepair());
 
     await expect(
-      history.getByText("Thread reply 867", { exact: true }),
+      history.getByText("Thread reply 2867", { exact: true }),
     ).toBeAttached();
     await expect(
       history.getByText("Thread reply 318", { exact: true }),
     ).toHaveCount(0);
-    await expect(rows).toHaveCount(500);
+    await expect(rows).toHaveCount(2500);
 
     const afterTop = await history.evaluate((el, id) => {
       const row = el.querySelector(`ol [data-message-id="${id}"]`);

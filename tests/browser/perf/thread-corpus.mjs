@@ -1,15 +1,12 @@
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 
 // The long-thread workload in docs/performance.md#thread-scrolling-targets: a
-// weekly-update thread of 5,000 replies, ten times what the thread panel keeps
-// loaded at once (10 initial replies plus nine pages of 50). Text, timestamps
+// weekly-update thread of 5,000 replies. Text, timestamps
 // and structure are fixed; keys are ephemeral. Bodies mix plain prose, Markdown
 // lists, mentions and links, and their lengths follow a real long thread's
 // top-level reply heights (median ~280px in a 580px pane).
 export const THREAD_CHANNEL = "22222222-2222-4222-8222-222222222222";
 export const THREAD_REPLIES = 5000;
-/** Replies a full window holds at the newest end. */
-export const THREAD_WINDOW = 460;
 
 const topics = ["platform", "growth", "infra", "mobile", "design", "support"];
 const items = [

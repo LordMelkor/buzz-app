@@ -4,13 +4,12 @@ import {
   populateThread,
   THREAD_CHANNEL,
   THREAD_REPLIES,
-  THREAD_WINDOW,
 } from "./thread-corpus.mjs";
 import { hoverMessage } from "../message-actions.mjs";
 import { settle } from "../timeline.mjs";
 
-// Browser-only: scrolling a 5,000-reply thread once the panel's window of
-// loaded replies is full, and reading on past it as the window slides. Rendering
+// Browser-only: scrolling a loaded prefix of a 5,000-reply thread and reading
+// into its older history as the panel's resident window slides. Rendering
 // and scroll cost at that scale need a real engine; frame intervals reproduce
 // the compositing stalls only in WebKit (docs/performance.md#thread-scrolling).
 test.use({
@@ -72,8 +71,7 @@ const firstTopLevel = (element) =>
 
 // Each older page is requested by upward wheel input at the top and held by
 // the fixture until released, so each step waits for its request and for a
-// new reply at the top. Ten pages fill the window; later pages slide it,
-// evicting newer pages.
+// new reply at the top. Reading past the resident limit evicts newer pages.
 async function loadHistory(page, app, pages) {
   const element = history(page);
   const box = await element.boundingBox();
@@ -96,13 +94,17 @@ async function loadHistory(page, app, pages) {
   await settle(page, element);
   return element.locator(topLevel).count();
 }
-// Top-level replies in the full window at the newest end.
-const windowTopLevel = (app) =>
+const PAGE_SIZE = 50;
+const FIRST_PAGE_SIZE = 10;
+const RESIDENT_PAGES = 50;
+const GESTURE_PAGES = 10;
+const loadedReplies = (pages) => FIRST_PAGE_SIZE + (pages - 1) * PAGE_SIZE;
+const gestureTopLevel = (app) =>
   app.inboxWindow.replies
-    .slice(-THREAD_WINDOW)
+    .slice(-loadedReplies(GESTURE_PAGES))
     .filter((event) => !isNested(event)).length;
 // Pages read before the measured one: the window has slid ten pages past full.
-const DEEP_PAGES = 20;
+const DEEP_PAGES = RESIDENT_PAGES + 10;
 
 // One older page read into a full window deep in the thread: its rows land
 // above the reader while a newer page is evicted below. Reports the frame
@@ -143,7 +145,7 @@ async function deepPage(page, app, perf, ids, browserName) {
     },
     work: {
       engine: browserName,
-      repliesRead: 10 + 50 * DEEP_PAGES,
+      repliesRead: loadedReplies(DEEP_PAGES + 1),
       topLevelBefore: before,
     },
   });
@@ -159,11 +161,11 @@ async function deepPage(page, app, perf, ids, browserName) {
   await perf.save(sample);
   expect(sample.work.wheels, "real wheel input").toBeGreaterThan(0);
   expect(sample.work.olderReadsDuring, "one older page").toBe(1);
-  // Ten pages of 50: without eviction the panel would hold every reply read.
+  // Without eviction the panel would hold every reply read.
   expect(
     sample.work.topLevelAfter,
     "the window stays bounded as it slides",
-  ).toBeLessThanOrEqual(500);
+  ).toBeLessThanOrEqual(RESIDENT_PAGES * PAGE_SIZE);
 }
 const isNested = (event) =>
   event.tags.some(([name, , , marker]) => name === "e" && marker === "root");
@@ -196,9 +198,9 @@ for (const name of [
         await deepPage(page, app, perf, ids, browserName);
         return;
       }
-      const loaded = await loadHistory(page, app, 10);
-      expect(loaded, "the full window at the newest end").toBe(
-        windowTopLevel(app),
+      const loaded = await loadHistory(page, app, GESTURE_PAGES);
+      expect(loaded, "the prepared replies at the newest end").toBe(
+        gestureTopLevel(app),
       );
       await element.evaluate((node) => {
         node.scrollTop = node.scrollHeight;

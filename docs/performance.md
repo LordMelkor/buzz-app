@@ -82,22 +82,23 @@ the two commits, collect a new baseline.
 
 `thread-scroll` scrolls a 5,000-reply weekly-update thread from 40 authors
 (`tests/browser/perf/thread-corpus.mjs`, signed once per worker), each reply opening
-with its position in the thread ("Message #142"), with the
-panel's window of ten pages (460 replies) filled at the newest end first.
+with its position in the thread ("Message #142"). The fling and reversal
+samples load the newest ten pages (460 replies) first.
 `thread-scroll-deep-page` reads one older page into a window that has slid ten
-pages deep and reports its cadence, `readingShiftPx` (how far the row being read
-moved) and the window's top-level rows. Chromium scrolls threads off the main thread, so its
-frame spacing stays smooth even when compositing is slow; read its counters
-instead. `--browser webkit` shows those stalls in frame spacing, but has no
+pages past the 50-page resident limit. It reports cadence, `readingShiftPx`
+(how far the row being read moved) and the window's top-level rows.
+Chromium scrolls threads off the main thread, so its frame spacing stays smooth
+even when compositing is slow. Read its counters instead. `--browser webkit`
+shows those stalls in frame spacing, but has no
 counters, CPU throttling or real gesture timing. Neither shows trackpad momentum
 or painted pixels: `domGapFrames` can read zero while the macOS app shows blank
 regions. For that, use the native run below.
 
 ### Thread scrolling targets
 
-For the 5,000-reply thread in the macOS app, with the window full at the newest
-end (460 replies), on a 60 Hz display. A run is two upward trackpad flings with a reversal, then Jump to
-latest. The targets are advisory.
+For the 5,000-reply thread in the macOS app, with the newest 460 replies loaded,
+on a 60 Hz display. A run is two upward trackpad flings with a reversal, then
+Jump to latest. The targets are advisory.
 
 | While scrolling the window | Target | Ceiling |
 | --- | --- | --- |
