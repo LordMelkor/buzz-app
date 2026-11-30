@@ -748,9 +748,7 @@ function ThreadMessages({
   const detached = strict && !!snapshot.canLoadBack;
   const newestAtTop = order === "descending";
   const latestNeedsPage = ordered
-    ? newestAtTop
-      ? !!snapshot.canLoadBack
-      : snapshot.canLoadMore
+    ? !!(newestAtTop ? snapshot.canLoadBack : snapshot.canLoadMore)
     : detached;
   const complete = countsArrivals(snapshot);
   const activitySnapshot = useActivityHistorySnapshot(
@@ -2105,6 +2103,7 @@ function ThreadMessages({
   const jumpToLatest = () => {
     const element = scroller.current;
     if (!element) return;
+    restSheet();
     // Newer pages were evicted: the latest replies are not below.
     if (ordered) {
       olderAnchor.current = undefined;
@@ -2131,7 +2130,6 @@ function ThreadMessages({
     element.focus({ preventScroll: true });
     setShowJumpToLatest(false);
     setNewMessageCount(0);
-    restSheet();
     element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
     if (jumpTimer.current !== undefined) clearTimeout(jumpTimer.current);
     jumpTimer.current = setTimeout(() => {

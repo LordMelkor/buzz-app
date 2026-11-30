@@ -1272,7 +1272,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   padding: 0;
 }
 .threadHistory [data-thread-rows] > ol {
-  padding-block-start: var(--thread-order-headroom, 0px);
+  padding-block-start: var(--thread-order-headroom, 0);
 }
 /* A thread notice keeps its recovery aligned beneath its text. */
 .threadNotice {

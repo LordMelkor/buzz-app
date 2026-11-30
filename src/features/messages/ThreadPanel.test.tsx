@@ -3280,14 +3280,14 @@ const threadReply = (id: string, replyParentId: string) => ({
   replyParentId,
   createdAt: 2,
 });
-/** Lays rows out 2,000 px apart, 500 px tall, scrolling with the reader. */
-function layOutRows(ids: readonly string[]) {
+/** Lays rows out 500 px tall and scrolls them with the reader. */
+function layOutRows(ids: readonly string[], spacing = 2000) {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
     function (this: HTMLElement) {
       const index = ids.indexOf(this.dataset.messageId ?? "");
       return index < 0
         ? new DOMRect(0, 0, 500, 600)
-        : new DOMRect(0, index * 2000 - this.scrollTop, 500, 500);
+        : new DOMRect(0, index * spacing - this.scrollTop, 500, 500);
     },
   );
 }
@@ -4149,10 +4149,10 @@ it("holds an ordered reply when its branch gains a different displayed parent", 
   };
   h.snapshot.replies = [original, parent, reply];
   const layout = [original.id, parent.id, reply.id];
-  layOutRows(layout);
+  layOutRows(layout, 1200);
   h.resize(25000);
   h.render();
-  h.scroll(4000);
+  h.scroll(2400);
   expect(screen.queryByText(/earlier reply unavailable/i)).toBeNull();
   fireEvent.wheel(h.element, { deltaY: -30 });
   expect(h.view.loadBack).toHaveBeenCalledOnce();
@@ -4165,5 +4165,5 @@ it("holds an ordered reply when its branch gains a different displayed parent", 
   h.snapshot.replies = [parent, reply];
   h.render();
   expect(screen.getByText(/earlier reply unavailable/i)).toBeVisible();
-  expect(h.element.scrollTop).toBe(2000);
+  expect(h.element.scrollTop).toBe(1200);
 });
