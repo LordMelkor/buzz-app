@@ -11,7 +11,7 @@ declare global {
       ids: string[];
       direction: ReaderList["direction"];
       hold?: string;
-      load?: boolean;
+      load?: boolean | "unmarked";
     };
   }
 }
@@ -32,18 +32,18 @@ function ReaderOrderControl({
         onClick={async () => {
           const request = window.fixtureReaderOrder;
           if (!request || request.rootId !== threadRootId) return;
-          if (request.load)
-            await session.read(
-              [
-                {
-                  kinds: [9, 40002],
-                  "#h": [channelId],
-                  ids: request.ids,
-                  limit: request.ids.length,
-                },
-              ],
-              { nativeRangeOnly: true },
-            );
+          if (request.load) {
+            const filters = [
+              {
+                kinds: [9, 40002],
+                "#h": [channelId],
+                ids: request.ids,
+                limit: request.ids.length,
+              },
+            ];
+            if (request.load === "unmarked") await session.read(filters);
+            else await session.read(filters, { nativeRangeOnly: true });
+          }
           arrange(request, request.hold ? { hold: request.hold } : undefined);
         }}
       >

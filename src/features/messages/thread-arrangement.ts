@@ -2,6 +2,27 @@ import type { ReaderList } from "../conversation/contracts";
 import type { ChannelMessage } from "../relay/contracts";
 import { compareMessages } from "../relay/message-order";
 
+type VerticalBounds = { top: number; bottom: number };
+
+export function overlapsViewport(
+  row: VerticalBounds,
+  viewport: VerticalBounds,
+) {
+  return row.bottom > viewport.top && row.top < viewport.bottom;
+}
+
+export function heldReplyTarget(
+  viewport: VerticalBounds & { paddingTop: number },
+  reply?: VerticalBounds & { contentTop: number },
+) {
+  if (reply && overlapsViewport(reply, viewport))
+    return {
+      top: reply.contentTop,
+      offset: reply.contentTop - viewport.top - viewport.paddingTop,
+    };
+  return { top: (viewport.top + viewport.bottom) / 2, offset: undefined };
+}
+
 export function arrange(
   loaded: readonly ChannelMessage[],
   { ids, direction }: ReaderList,
