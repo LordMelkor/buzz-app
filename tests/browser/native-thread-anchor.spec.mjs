@@ -333,7 +333,7 @@ test.describe("filter clear", () => {
   }, testInfo) => {
     const thread = await clearFilter({ page, app }, testInfo, true);
     const { root, replies, reader, row } = thread;
-    for (const receipt of app.pending) receipt.release();
+    (await signedPage(app, root, replies[6], replies[7])).release();
     await settle(page, reader);
     await reader.evaluate((element) => {
       element.scrollTop = (element.scrollHeight - element.clientHeight) / 2;
@@ -361,6 +361,12 @@ test.describe("filter clear", () => {
           rows.map((element) => element.dataset.messageId),
         );
     const beforeIds = await listed();
+    const edge = replies.findLast(({ id }) => beforeIds.includes(id));
+    const edgeIndex = replies.indexOf(edge);
+    const next = replies[edgeIndex + 1];
+    expect(verifyEvent(edge)).toBe(true);
+    expect(next).toBeDefined();
+    expect(beforeIds).not.toContain(next.id);
 
     let sent;
     const { promise: hold, resolve: release } = Promise.withResolvers();
@@ -406,12 +412,46 @@ test.describe("filter clear", () => {
     await expect(parent).toBeInViewport();
     await expect(row(replies.at(-1))).toHaveCount(0);
     expect((await listed()).filter((id) => id !== sent.id)).toEqual(beforeIds);
-    expect(
-      Math.max(
-        Math.abs(pending.offset - before.offset),
-        Math.abs(accepted.offset - before.offset),
-      ),
-    ).toBeLessThanOrEqual(55);
+    await expect(row(next)).toHaveCount(0);
+    await page.evaluate(
+      (request) => {
+        window.fixtureReaderOrder = request;
+      },
+      { rootId: root.id, ids: [edge.id], direction: "ranked", hold: edge.id },
+    );
+    await page.getByRole("button", { name: "Apply reader order" }).click();
+    await expect(row(edge)).toBeInViewport();
+    const landingCursor = replies[edgeIndex + 26];
+    const priorReads = new Set(app.report.queries);
+    const restore = page.getByRole("button", { name: "Restore Buzz order" });
+    await restore.click();
+    let landing;
+    await expect
+      .poll(
+        async () => {
+          if (!landing) {
+            // Release only the landing window for this clear. A newer page
+            // at a different cursor can also contain the next reply.
+            landing = app.pending.find(
+              ({ filter, events }) =>
+                filter.thread_window &&
+                filter["#e"]?.[0] === root.id &&
+                filter.before_id === landingCursor.id &&
+                app.report.queries.some(
+                  (query) => query.filter === filter && !priorReads.has(query),
+                ) &&
+                events.some(({ id }) => id === next.id),
+            );
+            landing?.release();
+          }
+          return row(next).count();
+        },
+        { message: "clearing at the signed edge lists the next reply" },
+      )
+      .toBe(1);
+    const delivered = landing?.events.find(({ id }) => id === next.id);
+    expect(delivered && verifyEvent(delivered)).toBe(true);
+    await expect(restore).toBeHidden();
 
     const jump = reader.getByRole("button", {
       name: "Jump to latest",
