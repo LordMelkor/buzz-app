@@ -1265,9 +1265,10 @@ it("reopens at the newest page after closing from a deep native placement", asyn
     view.snapshot().replies.map((row) => row.id);
 
   await view.refresh();
-  await h.session.read([
-    { kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 },
-  ]);
+  await h.session.read(
+    [{ kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 }],
+    { nativeRangeOnly: true },
+  );
   expect(ids(view)).toEqual(latest);
   expect(
     await view.placeAtReply?.(target.id, new AbortController().signal),
@@ -1357,9 +1358,10 @@ it("repairs both edges of an aged deep window after interrupted replay and reope
   h.traffic.established(channel);
   const view = h.session.thread(channel, root.id);
   await view.refresh();
-  await h.session.read([
-    { kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 },
-  ]);
+  await h.session.read(
+    [{ kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 }],
+    { nativeRangeOnly: true },
+  );
   expect(
     await view.placeAtReply?.(target.id, new AbortController().signal),
   ).toBe(true);
@@ -1426,51 +1428,98 @@ it("repairs both edges of an aged deep window after interrupted replay and reope
   reopened.dispose();
 });
 
-it("keeps an unselected Search hit out of native history until paging reaches it", async () => {
-  const hitAuthor = keypair();
-  const hit = message(hitAuthor, channel, "reply 31", 310, [
-    ["e", root.id, "", "reply"],
-  ]);
-  const latest = Array.from({ length: 10 }, (_, index) => at(870 + index));
-  const history = [hit, at(869), ...latest];
-  const h = await setup((filter) => {
-    if (filter.authors?.includes(hitAuthor.pubkey)) return [hit];
-    if (filter.ids?.includes(hit.id)) return [hit];
-    return serving(history)(filter);
-  });
-  h.traffic.state({ status: "connected", routes: [] });
-  h.traffic.established(channel);
-  const view = h.session.thread(channel, root.id);
-  await view.refresh();
-  expect(view.snapshot().replies.map((reply) => reply.id)).toEqual(
-    latest.map((reply) => reply.id),
-  );
+it.each([false, true])(
+  "retains an unclicked reply outside the native window according to its read (native range only: %s)",
+  async (nativeRangeOnly) => {
+    const hitAuthor = keypair();
+    const hit = message(hitAuthor, channel, "reply 31", 310, [
+      ["e", root.id, "", "reply"],
+    ]);
+    const latest = Array.from({ length: 10 }, (_, index) => at(870 + index));
+    const history = [hit, at(869), ...latest];
+    const h = await setup((filter) => {
+      if (filter.authors?.includes(hitAuthor.pubkey)) return [hit];
+      if (filter.ids?.includes(hit.id)) return [hit];
+      return serving(history)(filter);
+    });
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel);
+    const view = h.session.thread(channel, root.id);
+    await view.refresh();
+    expect(view.snapshot().replies.map((reply) => reply.id)).toEqual(
+      latest.map((reply) => reply.id),
+    );
 
-  const { events } = await h.session.readPage(
-    [{ kinds: [9], "#h": [channel], authors: [hitAuthor.pubkey], limit: 50 }],
-    { fresh: true, priority: "foreground" },
-  );
-  expect(events.map((event) => event.id)).toContain(hit.id);
-  const ids = (view: typeof h.view) =>
-    view.snapshot().replies.map((row) => row.id);
-  expect(ids(view)).toEqual(latest.map((row) => row.id));
+    const filters = [
+      { kinds: [9], "#h": [channel], authors: [hitAuthor.pubkey], limit: 50 },
+    ];
+    const { events } = await h.session.readPage(filters, {
+      fresh: true,
+      priority: "foreground",
+      nativeRangeOnly,
+    });
+    expect(events.map((event) => event.id)).toContain(hit.id);
+    const ids = (view: typeof h.view) =>
+      view.snapshot().replies.map((row) => row.id);
+    const expected = (nativeRangeOnly ? latest : [hit, ...latest]).map(
+      (row) => row.id,
+    );
+    expect(ids(view)).toEqual(expected);
 
-  view.dispose();
-  const reopened = h.session.thread(channel, root.id);
-  expect(ids(reopened)).toEqual(latest.map((row) => row.id));
-  await reopened.refresh();
-  expect(ids(reopened)).toEqual(latest.map((row) => row.id));
+    await h.session.readPage(filters, { fresh: true, nativeRangeOnly: true });
+    expect(ids(view)).toEqual(expected);
+    view.dispose();
+    const reopened = h.session.thread(channel, root.id);
+    expect(ids(reopened)).toEqual(expected);
+    await reopened.refresh();
+    expect(ids(reopened)).toEqual(expected);
 
-  const clicked = h.session.thread(channel, hit.id, { exact: true });
-  await clicked.refresh();
-  expect(clicked.snapshot().target?.id).toBe(hit.id);
-  expect(ids(clicked)).toContain(hit.id);
-  clicked.dispose();
+    const clicked = h.session.thread(channel, hit.id, { exact: true });
+    await clicked.refresh();
+    expect(clicked.snapshot().target?.id).toBe(hit.id);
+    expect(ids(clicked)).toContain(hit.id);
+    clicked.dispose();
 
-  await reopened.loadMore();
-  expect(ids(reopened)).toEqual(history.map((row) => row.id));
-  reopened.dispose();
-});
+    await reopened.loadMore();
+    expect(ids(reopened)).toEqual(history.map((row) => row.id));
+    reopened.dispose();
+  },
+);
+
+it.each([false, true])(
+  "rechecks a marked reply in an open view (evict: %s)",
+  async (evict) => {
+    const hit = at(31);
+    const latest = Array.from({ length: 10 }, (_, index) => at(870 + index));
+    const h = await setup((filter) => {
+      if (filter.ids?.includes(hit.id)) return [hit];
+      return serving([hit, ...latest])(filter);
+    });
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel);
+    const view = h.session.thread(channel, root.id);
+    await view.refresh();
+    const filters = [{ kinds: [9], "#h": [channel], ids: [hit.id], limit: 1 }];
+    await h.session.readPage(filters, { fresh: true, nativeRangeOnly: true });
+    const ids = () => view.snapshot().replies.map((row) => row.id);
+    expect(view.snapshot().loaded?.some(({ id }) => id === hit.id)).toBe(true);
+    expect(ids()).not.toContain(hit.id);
+
+    if (evict) {
+      h.traffic.receive(
+        Array.from({ length: 160 }, (_, n) =>
+          message(author, channel, "Later root ".padEnd(64 * 1024), 1000 + n),
+        ),
+      );
+      h.traffic.receive([at(880)]);
+    } else {
+      await h.session.readPage(filters, { fresh: true });
+    }
+    expect(view.snapshot().loaded?.some(({ id }) => id === hit.id)).toBe(true);
+    const expected = evict ? [...latest, at(880)] : [hit, ...latest];
+    expect(ids()).toEqual(expected.map(({ id }) => id));
+  },
+);
 
 it("shows a read view's window, then reads older pages for the parent of a loaded reply, and leaves other views bounded", async () => {
   const parent = filler(0);
@@ -1568,7 +1617,9 @@ it("reaches an admitted parent through native paging on reopen", async () => {
     return serve(filter);
   });
   await h.view.refresh();
-  await h.session.read([{ ids: [parent.id], "#h": [channel], limit: 1 }]);
+  await h.session.read([{ ids: [parent.id], "#h": [channel], limit: 1 }], {
+    nativeRangeOnly: true,
+  });
   h.view.dispose();
 
   const view = h.session.thread(channel, root.id, { reading: true });
@@ -1593,6 +1644,45 @@ it("reaches an admitted parent through native paging on reopen", async () => {
   } finally {
     release.resolve();
     unsubscribe();
+    view.dispose();
+  }
+});
+
+it("lists an ordinarily admitted parent on reopen without seeking", async () => {
+  const parent = filler(0);
+  const child = nested("child", 100, parent.id);
+  const serve = serving([
+    parent,
+    ...Array.from({ length: 12 }, (_, n) => filler(n + 1)),
+    child,
+  ]);
+  const h = await setup((filter) =>
+    filter.ids?.includes(parent.id) ? [parent] : serve(filter),
+  );
+  await h.view.refresh();
+  expect(h.view.snapshot().replies.map((row) => row.id)).not.toContain(
+    parent.id,
+  );
+  await h.session.read([{ ids: [parent.id], "#h": [channel], limit: 1 }]);
+  h.view.dispose();
+
+  const before = h.requests.length;
+  const view = h.session.thread(channel, root.id, { reading: true });
+  try {
+    await view.refresh();
+    const snapshot = view.snapshot();
+    expect(snapshot.replies.map((row) => row.id)).toEqual(
+      expect.arrayContaining([parent.id, child.id]),
+    );
+    expect(snapshot).toMatchObject({
+      status: "ready",
+      direction: "older",
+      anchored: false,
+      canLoadMore: true,
+      seeking: undefined,
+    });
+    expect(windows(h.requests.slice(before))).toEqual([10]);
+  } finally {
     view.dispose();
   }
 });

@@ -153,6 +153,11 @@ export function threadFailure(
   return undefined;
 }
 
+type ThreadAdmission = (
+  events: readonly RelayEvent[],
+  nativeRangeOnly?: boolean,
+) => readonly RelayEvent[];
+
 /** Session-owned evidence. Finite page cursors NEVER come from the live/local display union. */
 export function createThreadView({
   channelId,
@@ -188,7 +193,7 @@ export function createThreadView({
   agentOwner?: ((pubkey: string) => string | undefined) | undefined;
   reader: RelayReader;
   targetReader?: RelayReader;
-  admitTarget?: (events: readonly RelayEvent[]) => readonly RelayEvent[];
+  admitTarget?: ThreadAdmission;
   seed: RelayEvent | undefined;
   /** Ignored by exact views and by a view of a reply. */
   resume?: ThreadResume | undefined;
@@ -208,9 +213,7 @@ export function createThreadView({
   /** The session's send clock; rendered replies raise its channel watermark. */
   clock?: MessageClock;
   /** Exact finite reads enter session reconciliation only after a complete fold. */
-  admit?:
-    | ((events: readonly RelayEvent[]) => readonly RelayEvent[])
-    | undefined;
+  admit?: ThreadAdmission | undefined;
   /** Opened while the stream was down, or before it was up: the first read
    * is the snapshot its establishment refresh must reach. */
   dropped?: boolean;
@@ -249,6 +252,7 @@ export function createThreadView({
     : undefined;
   let remote: readonly RelayEvent[] = [];
   let remoteIds = new Set<string>();
+  const marked = new Set<string>();
   let staged: readonly RelayEvent[] = [];
   let selectionStaged: readonly RelayEvent[] = [];
   let selectionController: AbortController | undefined;
@@ -278,6 +282,9 @@ export function createThreadView({
       (!upper || afterUpperBound({ created_at: seconds, id }, upper))
     );
   };
+  const inReaderRange = (seconds: number, id: string) =>
+    (nativeRange !== undefined && !placement && !marked.has(id)) ||
+    inNativeRange(seconds, id);
   const isReply = (event: RelayEvent) =>
     !AUX.has(event.kind) &&
     event.id !== rootId &&
@@ -291,7 +298,7 @@ export function createThreadView({
         .filter(
           (event) =>
             isReply(event) &&
-            (mode === "legacy" || inNativeRange(event.created_at, event.id)) &&
+            (mode === "legacy" || inReaderRange(event.created_at, event.id)) &&
             event.id !== subthreadId &&
             !(exact && event.id === messageId),
         )
@@ -554,7 +561,7 @@ export function createThreadView({
     if (mode !== "legacy" && !subthreadId) {
       nextReplies = nextReplies.filter(
         (row) =>
-          inNativeRange(row.createdAt, row.id) ||
+          inReaderRange(row.createdAt, row.id) ||
           (placement?.revision !== selectionRevision &&
             (row.id === target?.id || row.id === selectedReply)) ||
           (!placement?.upper && deliveries.has(row.id)),
@@ -598,6 +605,7 @@ export function createThreadView({
       selectionStaged = [];
       remote = [];
       remoteIds.clear();
+      marked.clear();
       staged = [];
       rootId = undefined;
       cursor = undefined;
@@ -625,16 +633,18 @@ export function createThreadView({
     }
     return true;
   }
-  function receive(events: readonly RelayEvent[]) {
+  function receive(events: readonly RelayEvent[], marks?: ReadonlySet<string>) {
     if (disposed || !canAccess() || (!rootId && !exact)) return;
-    const fresh = events.filter((event) => !remoteIds.has(event.id));
-    if (!fresh.length) return;
-    const incoming = related(fresh);
-    if (!incoming.length) return;
-    if (retain(union(remote, incoming))) {
-      publish();
-      advance();
-    }
+    let cleared = false;
+    for (const { id } of events)
+      if (!marks?.has(id) && marked.delete(id)) cleared = true;
+    const fresh = events.filter(({ id }) => !remoteIds.has(id));
+    const incoming = fresh.length ? related(fresh) : [];
+    if (!incoming.length && !cleared) return;
+    if (incoming.length && !retain(union(remote, incoming))) return;
+    for (const { id } of incoming) if (marks?.has(id)) marked.add(id);
+    publish();
+    advance();
   }
   /** Reads the next older page once no read runs or waits on recovery: one
    * asked for, else, in the background, one that may hold the parent of a
@@ -995,7 +1005,7 @@ export function createThreadView({
         !extending,
       );
       if (!active()) return false;
-      const admitted = related(acceptTarget(landing.events));
+      const admitted = related(acceptTarget(landing.events, true));
       if (!active()) return false;
       if (
         (!extending && !admitted.some((event) => event.id === target.id)) ||
@@ -1072,6 +1082,7 @@ export function createThreadView({
     const anchorUpper = placement?.upper;
     const fromAnchor = replace && anchorUpper !== undefined;
     const repairUpper = replace && !refresh?.latest ? anchorUpper : undefined;
+    const nativeRangeOnly = !!placement && (!replace || !!repairUpper);
     const repairLower = repairUpper ? nativeRange : undefined;
     const targetPages = replace && !fromAnchor ? Math.max(1, pages) : 1;
     let nextCursor = replace ? repairUpper : cursor;
@@ -1169,7 +1180,7 @@ export function createThreadView({
                 : {}),
             },
           ],
-          { signal, ...yielding },
+          { signal, ...yielding, nativeRangeOnly },
         );
       let firstWindow: ReturnType<typeof windowRead> | undefined;
       let root: readonly RelayEvent[] = [];
@@ -1276,7 +1287,7 @@ export function createThreadView({
           );
         }
         if (!active()) return;
-        const events = admit(response);
+        const events = admit(response, nativeRangeOnly);
         if (!active()) return;
         if (
           !events.some(

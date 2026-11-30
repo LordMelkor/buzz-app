@@ -184,6 +184,7 @@ test("filter clear holds the reply while restoring its native neighbors", async 
   await expect(row(next)).toBeVisible();
   await expect(row(target)).toBeVisible();
   await jumpToLatest(thread);
+  await expect(row(next)).toHaveCount(0);
 });
 
 test("reconnecting a stale thread after a deep clear keeps the same reply in place", async ({

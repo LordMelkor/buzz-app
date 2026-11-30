@@ -33,14 +33,17 @@ function ReaderOrderControl({
           const request = window.fixtureReaderOrder;
           if (!request || request.rootId !== threadRootId) return;
           if (request.load)
-            await session.read([
-              {
-                kinds: [9, 40002],
-                "#h": [channelId],
-                ids: request.ids,
-                limit: request.ids.length,
-              },
-            ]);
+            await session.read(
+              [
+                {
+                  kinds: [9, 40002],
+                  "#h": [channelId],
+                  ids: request.ids,
+                  limit: request.ids.length,
+                },
+              ],
+              { nativeRangeOnly: true },
+            );
           arrange(request, request.hold ? { hold: request.hold } : undefined);
         }}
       >
