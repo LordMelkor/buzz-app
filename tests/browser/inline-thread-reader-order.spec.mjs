@@ -1,46 +1,52 @@
-import { test, expect } from "./fixture.mjs";
-import { open, clickRow } from "./timeline.mjs";
+import { expect, test } from "./fixture.mjs";
+import {
+  closeSettings,
+  openSettings,
+  selectSettingsSection,
+} from "./navigation.mjs";
+import { setPluginEnabled } from "./plugin-settings.mjs";
+import { clickRow, open, settle } from "./timeline.mjs";
 
+const channel = "22222222-2222-4222-8222-222222222222";
 test.use({
+  fixedKeys: true,
+  channelIds: [channel, "beta"],
+  channelNames: { [channel]: "Alpha" },
   productionBroker: true,
   readState: true,
   threadUnread: true,
   threadPlacement: "inline",
   pluginFixtures: true,
   enabledPlugins: ["fixture.reader-order"],
-  historyCounts: { alpha: 20, beta: 1 },
-  video: "retain-on-failure",
+  historyCounts: { [channel]: 20, beta: 1 },
+  video: "on",
 });
 
-test("accepts a pointer click on the inline reader slot", async ({
+test("places the root below the slot and keeps the reply in view after plugin disable", async ({
   app,
   page,
 }) => {
+  await page.setViewportSize({ width: 1280, height: 650 });
   await open(page, app);
   const root = app.histories
-    .get("primary/alpha")
-    .find((row) => row.content.startsWith("Thread root"));
-  const first = app.append(
-    "primary",
-    "alpha",
-    "First inline witness",
-    true,
-    false,
-    root.id,
+    .get(`primary/${channel}`)
+    .find((row) => row.content === "Thread root 1");
+  const replies = Array.from({ length: 140 }, (_, index) =>
+    app.append(
+      "primary",
+      channel,
+      `Inline reply ${index + 1}`,
+      false,
+      false,
+      root.id,
+    ),
   );
-  const second = app.append(
-    "primary",
-    "alpha",
-    "Second inline witness",
-    true,
-    false,
-    root.id,
-  );
+  const [previous, target, next] = replies.slice(29, 32);
   await page.evaluate(
     (request) => {
       window.fixtureReaderOrder = request;
     },
-    { rootId: root.id, ids: [second.id, first.id], direction: "descending" },
+    { rootId: root.id, ids: [target.id], direction: "ranked", load: true },
   );
 
   await clickRow(
@@ -49,14 +55,63 @@ test("accepts a pointer click on the inline reader slot", async ({
       .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
       .getByRole("button", { name: /^View thread:/ }),
   );
-  const sheet = page.locator("[data-details-sheet-surface]").filter({
-    has: page.getByRole("heading", { name: "Thread", exact: true }),
-  });
+  const sheet = page.locator(
+    "[data-details-sheet-surface][data-contained-composer]",
+  );
+  const reader = sheet.getByRole("region", { name: "Thread messages" });
+  const rows = reader.locator("ol [data-message-id]");
+  const row = ({ id }) => rows.and(reader.locator(`[data-message-id="${id}"]`));
+  const released = new Set();
+  await expect
+    .poll(async () => {
+      for (const receipt of app.pending) {
+        if (receipt.filter.thread_window && !released.has(receipt)) {
+          released.add(receipt);
+          receipt.release();
+        }
+      }
+      return sheet.getAttribute("data-revealed");
+    })
+    .toBe("");
+
   await sheet.getByRole("button", { name: "Apply reader order" }).click();
-  const rows = sheet
-    .getByRole("region", { name: "Thread messages" })
-    .locator("ol [data-message-id]");
-  await expect(rows).toHaveCount(2);
-  await expect(rows.first()).toHaveAttribute("data-message-id", second.id);
-  await expect(rows.last()).toHaveAttribute("data-message-id", first.id);
+  await expect(rows).toHaveCount(1);
+  await expect(row(target)).toBeInViewport();
+  await settle(page, reader);
+  const slot = reader.locator("xpath=../preceding-sibling::*[1]");
+  const slotBox = await slot.boundingBox();
+  const rootBox = await reader
+    .locator(`[data-message-id="${root.id}"]`)
+    .boundingBox();
+  const slotBottom = slotBox.y + slotBox.height;
+  expect(rootBox.y - slotBottom).toBeCloseTo(2, 0);
+
+  const content = row(target).locator("[data-message-action-anchor]");
+  const before = (await content.boundingBox()).y - slotBottom;
+  await openSettings(page);
+  await selectSettingsSection(page, "Manage plugins");
+  await setPluginEnabled(page, "Reader order", false);
+  await closeSettings(page);
+  await expect(
+    sheet.getByRole("button", { name: "Restore Buzz order" }),
+  ).toHaveCount(0);
+
+  const heldPage = () =>
+    app.pending.find(
+      (receipt) =>
+        !released.has(receipt) &&
+        receipt.filter.thread_window &&
+        receipt.filter["#e"]?.includes(root.id) &&
+        receipt.events.some(({ id }) => id === target.id),
+    );
+  await expect.poll(() => Boolean(heldPage())).toBe(true);
+  heldPage().release();
+  await expect(row(previous)).toBeVisible();
+  await expect(row(next)).toBeVisible();
+  await expect(row(target)).toBeInViewport();
+  await settle(page, reader);
+
+  const header = await sheet.locator(".buzz-dialog-header").boundingBox();
+  const settled = (await content.boundingBox()).y - (header.y + header.height);
+  expect(settled - before).toBeCloseTo(-4, 0);
 });

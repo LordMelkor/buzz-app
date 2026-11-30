@@ -1188,7 +1188,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 [data-aside-docked] .threadHistory {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
 }
-[data-contained-composer]
+[data-details-sheet-surface][data-contained-composer]
   .readerBar
   + [data-thread-history-frame]
   > .threadHistory {

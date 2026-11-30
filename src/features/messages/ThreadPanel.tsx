@@ -956,13 +956,11 @@ function ThreadMessages({
         contentHeight: number;
         scrollTop: number;
         viewportHeight: number;
-        paddingTop: number;
         anchor?: { element: HTMLElement; top: number };
         line?: number;
       }
     | undefined
   >(undefined);
-  const hasArrangement = !!ordered;
   const captureResizePosition = useCallback(() => {
     const element = scroller.current;
     if (!element || !positioned.current || !element.clientHeight) return;
@@ -979,9 +977,6 @@ function ThreadMessages({
       contentHeight: element.scrollHeight,
       scrollTop: element.scrollTop,
       viewportHeight: height,
-      paddingTop: hasArrangement
-        ? Number.parseFloat(getComputedStyle(element).paddingTop)
-        : 0,
       ...(row
         ? {
             anchor: {
@@ -992,7 +987,7 @@ function ThreadMessages({
         : {}),
       ...(line ? { line: line.getBoundingClientRect().top - top } : {}),
     };
-  }, [hasArrangement]);
+  }, []);
   // Read the old viewport before positioning effects capture the new layout.
   useLayoutEffect(() => {
     if (!arrangement) return;
@@ -3243,17 +3238,14 @@ function readerArrangementAnchor(
   element: HTMLElement,
   kept: ReadonlySet<string>,
   hold?: string,
-  reading?: { viewportHeight: number; scrollTop: number; paddingTop: number },
+  reading?: { viewportHeight: number; scrollTop: number },
 ) {
   const rows = [
     ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
   ];
   const viewport = element.getBoundingClientRect();
   const top = reading
-    ? viewport.top +
-      (reading.scrollTop - element.scrollTop) +
-      (Number.parseFloat(getComputedStyle(element).paddingTop) -
-        reading.paddingTop)
+    ? viewport.top + (reading.scrollTop - element.scrollTop)
     : viewport.top;
   const height = reading?.viewportHeight ?? viewport.height;
   const bottom = top + height;
