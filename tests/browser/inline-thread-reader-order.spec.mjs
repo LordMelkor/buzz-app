@@ -22,7 +22,7 @@ test.use({
   video: "on",
 });
 
-test("places the root below the slot and keeps the reply in view after plugin disable", async ({
+test("keeps the midpoint reply in view through plugin disable in the inline sheet", async ({
   app,
   page,
 }) => {
@@ -31,7 +31,7 @@ test("places the root below the slot and keeps the reply in view after plugin di
   const root = app.histories
     .get(`primary/${channel}`)
     .find((row) => row.content === "Thread root 1");
-  const replies = Array.from({ length: 140 }, (_, index) =>
+  const replies = Array.from({ length: 320 }, (_, index) =>
     app.append(
       "primary",
       channel,
@@ -42,11 +42,17 @@ test("places the root below the slot and keeps the reply in view after plugin di
     ),
   );
   const [previous, target, next] = replies.slice(29, 32);
+  const ranked = [replies[110], target, ...replies.slice(115, 120)];
   await page.evaluate(
     (request) => {
       window.fixtureReaderOrder = request;
     },
-    { rootId: root.id, ids: [target.id], direction: "ranked", load: true },
+    {
+      rootId: root.id,
+      ids: ranked.map(({ id }) => id),
+      direction: "ranked",
+      load: true,
+    },
   );
 
   await clickRow(
@@ -75,8 +81,10 @@ test("places the root below the slot and keeps the reply in view after plugin di
     .toBe("");
 
   await sheet.getByRole("button", { name: "Apply reader order" }).click();
-  await expect(rows).toHaveCount(1);
-  await expect(row(target)).toBeInViewport();
+  await expect(rows).toHaveCount(ranked.length);
+  await reader.evaluate((element) => {
+    element.scrollTop = 0;
+  });
   await settle(page, reader);
   const slot = reader.locator("xpath=../preceding-sibling::*[1]");
   const slotBox = await slot.boundingBox();
@@ -86,8 +94,17 @@ test("places the root below the slot and keeps the reply in view after plugin di
   const slotBottom = slotBox.y + slotBox.height;
   expect(rootBox.y - slotBottom).toBeCloseTo(2, 0);
 
+  await row(target).evaluate((message) => {
+    const history = message.closest("[data-message-scroller]");
+    const { top, height } = history.getBoundingClientRect();
+    history.scrollTop +=
+      message.getBoundingClientRect().top - (top + height / 2);
+  });
+  await expect(row(target)).toBeInViewport();
+  await settle(page, reader);
   const content = row(target).locator("[data-message-action-anchor]");
   const before = (await content.boundingBox()).y - slotBottom;
+  const queriesBeforeDisable = app.report.queries.length;
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
   await setPluginEnabled(page, "Reader order", false);
@@ -101,17 +118,33 @@ test("places the root below the slot and keeps the reply in view after plugin di
       (receipt) =>
         !released.has(receipt) &&
         receipt.filter.thread_window &&
-        receipt.filter["#e"]?.includes(root.id) &&
-        receipt.events.some(({ id }) => id === target.id),
+        receipt.filter["#e"]?.includes(root.id),
     );
+  const requestedAnchor = () =>
+    app.report.queries
+      .slice(queriesBeforeDisable)
+      .find(
+        ({ filter }) =>
+          filter.thread_cursor_id && filter["#e"]?.includes(root.id),
+      )?.filter.thread_cursor_id;
+  await expect.poll(requestedAnchor).toBeDefined();
+  expect(requestedAnchor()).toBe(target.id);
   await expect.poll(() => Boolean(heldPage())).toBe(true);
-  heldPage().release();
+  const receipt = heldPage();
+  expect(receipt.events.some(({ id }) => id === target.id)).toBe(true);
+  const header = await sheet.locator(".buzz-dialog-header").boundingBox();
+  const visibleTop = header.y + header.height;
+  await settle(page, reader);
+  expect((await content.boundingBox()).y - visibleTop - before).toBeCloseTo(
+    -4,
+    0,
+  );
+  receipt.release();
   await expect(row(previous)).toBeVisible();
   await expect(row(next)).toBeVisible();
   await expect(row(target)).toBeInViewport();
   await settle(page, reader);
 
-  const header = await sheet.locator(".buzz-dialog-header").boundingBox();
-  const settled = (await content.boundingBox()).y - (header.y + header.height);
+  const settled = (await content.boundingBox()).y - visibleTop;
   expect(settled - before).toBeCloseTo(-4, 0);
 });

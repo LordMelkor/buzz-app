@@ -1051,6 +1051,7 @@ function ThreadMessages({
         contentHeight: number;
         scrollTop: number;
         viewportHeight: number;
+        paddingTop: number;
         anchor?: { element: HTMLElement; top: number };
         line?: number;
       }
@@ -1060,6 +1061,8 @@ function ThreadMessages({
     const element = scroller.current;
     if (!element || !positioned.current || !element.clientHeight) return;
     const { top, height } = element.getBoundingClientRect();
+    const paddingTop = threadPaddingTop(element);
+    const origin = top + paddingTop;
     const row = firstVisibleRow(element, top);
     const line = unreadLineRef.current;
     resizePosition.current = {
@@ -1068,15 +1071,16 @@ function ThreadMessages({
       contentHeight: element.scrollHeight,
       scrollTop: element.scrollTop,
       viewportHeight: height,
+      paddingTop,
       ...(row
         ? {
             anchor: {
               element: row,
-              top: row.getBoundingClientRect().top - top,
+              top: row.getBoundingClientRect().top - origin,
             },
           }
         : {}),
-      ...(line ? { line: line.getBoundingClientRect().top - top } : {}),
+      ...(line ? { line: line.getBoundingClientRect().top - origin } : {}),
     };
   }, [firstVisibleRow]);
   // Read the old viewport before positioning effects capture the new layout.
@@ -1979,7 +1983,7 @@ function ThreadMessages({
       follow.current = !row;
       if (row && anchor)
         element.scrollTop += readingDrift(
-          element,
+          element.getBoundingClientRect().top,
           shownAnchor({ element: row, top: anchor.top }),
         );
     } else if (
@@ -2017,18 +2021,19 @@ function ThreadMessages({
           : saved && element.contains(saved.element)
             ? saved
             : undefined;
+      const paddingTop = threadPaddingTop(element);
+      const origin = element.getBoundingClientRect().top + paddingTop;
       if (line && reading.line !== undefined) {
         correctScrollTop(
           element,
-          Math.round(
-            line.getBoundingClientRect().top -
-              element.getBoundingClientRect().top -
-              reading.line,
-          ),
+          Math.round(line.getBoundingClientRect().top - origin - reading.line),
         );
         lineTop.current = element.scrollTop;
       } else if (anchor) {
-        correctScrollTop(element, readingDrift(element, shownAnchor(anchor)));
+        correctScrollTop(
+          element,
+          readingDrift(origin, shownAnchor(anchor, reading.paddingTop)),
+        );
         if (lineTop.current !== undefined) lineTop.current = element.scrollTop;
       }
     }
@@ -2045,7 +2050,8 @@ function ThreadMessages({
           ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
         ].find((row) => row.dataset.messageId === anchor.id);
         if (row) {
-          const drift = contentTop(row) - anchor.top;
+          const drift =
+            placementOffset(element, row, anchor.fromArrangement) - anchor.top;
           const headroom =
             anchor.fromArrangement || (orderChanged && ordered)
               ? Math.max(0, -(element.scrollTop + drift))
@@ -2267,7 +2273,10 @@ function ThreadMessages({
       } else if (previous.anchor && element.contains(previous.anchor.element)) {
         correctScrollTop(
           element,
-          readingDrift(element, shownAnchor(previous.anchor)),
+          readingDrift(
+            threadContentOrigin(element),
+            shownAnchor(previous.anchor, previous.paddingTop),
+          ),
         );
         if (lineTop.current !== undefined) lineTop.current = element.scrollTop;
       }
@@ -2279,7 +2288,12 @@ function ThreadMessages({
         const row = element.querySelector<HTMLElement>(
           `[data-message-id="${olderAnchor.current.id}"]`,
         );
-        if (row) olderAnchor.current.top = contentTop(row);
+        if (row)
+          olderAnchor.current.top = placementOffset(
+            element,
+            row,
+            olderAnchor.current.fromArrangement,
+          );
       }
       captureResizePosition();
     });
@@ -2854,11 +2868,9 @@ function ThreadMessages({
         targetAnchor.current = undefined;
         restoredArrangementOpening.current = boundary.opening;
         follow.current = false;
-        const top =
-          (scroller.current?.getBoundingClientRect().top ?? 0) + (offset ?? 0);
         olderAnchor.current = {
           id,
-          top,
+          top: offset ?? 0,
           ancestors,
           following: false,
           fromArrangement: true,
@@ -3013,7 +3025,11 @@ function ThreadMessages({
                     );
               if (row) {
                 anchor.element = row;
-                anchor.top = contentTop(row);
+                anchor.top = placementOffset(
+                  element,
+                  row,
+                  anchor.fromArrangement,
+                );
               }
             }
             // A browser-generated scroll during reflow must not replace the
@@ -3396,24 +3412,25 @@ function ThreadMessages({
 // quantizes scrollTop: round instead of letting tiny negative fractions lose a
 // whole pixel on every animation frame.
 function readingDrift(
-  element: HTMLElement,
+  origin: number,
   anchor: { element: HTMLElement; top: number },
 ) {
   return Math.round(
-    anchor.element.getBoundingClientRect().top -
-      element.getBoundingClientRect().top -
-      anchor.top,
+    anchor.element.getBoundingClientRect().top - origin - anchor.top,
   );
 }
 
 // A saved row that has since shrunk, as a reply does when it becomes a group's
 // line, keeps its offset only while part of it stays shown. Otherwise its top
 // meets the viewport's. A row without a laid-out box keeps its offset.
-function shownAnchor(anchor: { element: HTMLElement; top: number }) {
+function shownAnchor(
+  anchor: { element: HTMLElement; top: number },
+  paddingTop = 0,
+) {
   const { height } = anchor.element.getBoundingClientRect();
-  return !height || anchor.top + height > 0
+  return !height || anchor.top + paddingTop + height > 0
     ? anchor
-    : { element: anchor.element, top: 0 };
+    : { element: anchor.element, top: -paddingTop };
 }
 
 // Where a row's content starts. An older page can take the day divider and
@@ -3424,18 +3441,37 @@ function contentTop(row: HTMLElement) {
     .top;
 }
 
+function threadPaddingTop(element: HTMLElement) {
+  return Number.parseFloat(getComputedStyle(element).paddingTop);
+}
+
+function threadContentOrigin(element: HTMLElement) {
+  return element.getBoundingClientRect().top + threadPaddingTop(element);
+}
+
+function placementOffset(
+  element: HTMLElement,
+  row: HTMLElement,
+  fromArrangement?: true,
+) {
+  return contentTop(row) - (fromArrangement ? threadContentOrigin(element) : 0);
+}
+
 function readerArrangementAnchor(
   element: HTMLElement,
   kept: ReadonlySet<string>,
   hold?: string,
-  reading?: { viewportHeight: number; scrollTop: number },
+  reading?: { viewportHeight: number; scrollTop: number; paddingTop: number },
 ) {
   const rows = [
     ...element.querySelectorAll<HTMLElement>("ol [data-message-id]"),
   ];
   const viewport = element.getBoundingClientRect();
+  const paddingTop = threadPaddingTop(element);
   const top = reading
-    ? viewport.top + (reading.scrollTop - element.scrollTop)
+    ? viewport.top +
+      (reading.scrollTop - element.scrollTop) +
+      (paddingTop - reading.paddingTop)
     : viewport.top;
   const height = reading?.viewportHeight ?? viewport.height;
   const bottom = top + height;
@@ -3460,6 +3496,9 @@ function readerArrangementAnchor(
   return {
     id: hold ?? row?.dataset.messageId,
     top: content ?? middle,
-    offset: content === undefined ? undefined : content - top,
+    offset:
+      content === undefined
+        ? undefined
+        : content - top - (reading?.paddingTop ?? paddingTop),
   };
 }
