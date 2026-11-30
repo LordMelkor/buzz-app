@@ -10,6 +10,7 @@ declare global {
       rootId: string;
       ids: string[];
       direction: ReaderList["direction"];
+      hold?: string;
       load?: boolean;
     };
   }
@@ -40,7 +41,7 @@ function ReaderOrderControl({
                 limit: request.ids.length,
               },
             ]);
-          arrange(request);
+          arrange(request, request.hold ? { hold: request.hold } : undefined);
         }}
       >
         Apply reader order
