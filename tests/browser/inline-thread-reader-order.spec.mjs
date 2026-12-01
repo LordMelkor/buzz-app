@@ -148,3 +148,116 @@ test("keeps the midpoint reply in view through plugin disable in the inline shee
   const settled = (await content.boundingBox()).y - visibleTop;
   expect(settled - before).toBeCloseTo(-4, 0);
 });
+
+test("keeps header clearance when a reader accessory is empty and carries reader order to a side tab", async ({
+  app,
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 650 });
+  await open(page, app);
+  const root = app.histories
+    .get(`primary/${channel}`)
+    .find((row) => row.content === "Thread root 1");
+  const replies = Array.from({ length: 12 }, (_, index) =>
+    app.append(
+      "primary",
+      channel,
+      `Handoff reply ${index + 1}`,
+      false,
+      false,
+      root.id,
+    ),
+  );
+  const ranked = [replies[11], replies[7], replies[4]];
+  const released = new Set();
+  const releaseThread = () => {
+    for (const receipt of app.pending) {
+      if (receipt.filter.thread_window && !released.has(receipt)) {
+        released.add(receipt);
+        receipt.release();
+      }
+    }
+  };
+  const sheet = page.locator(
+    "[data-details-sheet-surface][data-contained-composer]",
+  );
+  const reader = sheet.getByRole("region", { name: "Thread messages" });
+
+  await clickRow(
+    page,
+    page
+      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
+      .getByRole("button", { name: /^View thread:/ }),
+  );
+  await expect
+    .poll(async () => {
+      releaseThread();
+      return sheet.getAttribute("data-revealed");
+    })
+    .toBe("");
+  await reader.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await settle(page, reader);
+  const header = await sheet.locator(".buzz-dialog-header").boundingBox();
+  const rootContent = await reader
+    .locator(`[data-message-id="${root.id}"] [data-message-action-anchor]`)
+    .boundingBox();
+  expect(rootContent.y).toBeGreaterThanOrEqual(header.y + header.height);
+
+  await sheet.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(sheet).toHaveCount(0);
+
+  await page.evaluate(
+    (request) => {
+      window.fixtureReaderOrder = request;
+    },
+    {
+      rootId: root.id,
+      ids: ranked.map(({ id }) => id),
+      direction: "ranked",
+      carry: true,
+    },
+  );
+  await clickRow(
+    page,
+    page
+      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
+      .getByRole("button", { name: /^View thread:/ }),
+  );
+  await expect
+    .poll(async () => {
+      releaseThread();
+      return sheet.getAttribute("data-revealed");
+    })
+    .toBe("");
+  await sheet.getByRole("button", { name: "Apply reader order" }).click();
+  await expect(reader.locator("ol [data-message-id]")).toHaveCount(
+    ranked.length,
+  );
+
+  await sheet
+    .getByRole("button", { name: "Move to side panel", exact: true })
+    .click();
+  await expect(sheet).toHaveCount(0);
+  const side = page.locator("[data-panel-workspace]");
+  const sideReader = side.getByRole("region", { name: "Thread messages" });
+  await expect
+    .poll(async () => {
+      releaseThread();
+      return sideReader.locator("ol [data-message-id]").count();
+    })
+    .toBe(ranked.length);
+  expect(
+    await sideReader
+      .locator("ol [data-message-id]")
+      .evaluateAll((rows) => rows.map(({ dataset }) => dataset.messageId)),
+  ).toEqual(ranked.map(({ id }) => id));
+  await side.getByRole("button", { name: "Restore Buzz order" }).click();
+  await expect
+    .poll(async () => {
+      releaseThread();
+      return sideReader.locator("ol [data-message-id]").count();
+    })
+    .toBeGreaterThan(ranked.length);
+});

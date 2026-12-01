@@ -1215,7 +1215,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
 }
 [data-details-sheet-surface][data-contained-composer]
-  .readerBar
+  .readerBar:not(:empty)
   + [data-thread-history-frame]
   > .threadHistory {
   padding-top: var(--space-half);
