@@ -2,7 +2,14 @@ const emptyPanels: never[] = [];
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cloneElement, StrictMode, type ReactElement } from "react";
+import { cloneElement, StrictMode, useRef, type ReactElement } from "react";
+import { Context } from "@deepseek-ai/cordis";
+import { PluginRuntime } from "../../plugins/runtime";
+import { ConversationService } from "../../features/conversation/service";
+import type {
+  ComposerAccessoryProps,
+  ConversationExtensions,
+} from "../../features/conversation/contracts";
 import {
   act,
   cleanup,
@@ -974,6 +981,7 @@ function fixture(
     memberAgents?: 1 | 2;
     readCapability?: "read-only" | "unsupported";
     guest?: boolean;
+    extensions?: ConversationExtensions;
   } = {},
 ) {
   const viewer = keypair(),
@@ -1555,7 +1563,9 @@ function fixture(
     view: (
       <StrictMode>
         <InboxPage
-          tabs={(props) => <PageTabs {...props} host={host} />}
+          tabs={(props) => (
+            <PageTabs {...props} host={host} extensions={options.extensions} />
+          )}
           relay={relay}
           navigator={{ open } as unknown as Navigation}
         />
@@ -5799,4 +5809,166 @@ it("moves solo emoji into a shared row and back after a live removal", async () 
   expect(screen.getAllByRole("button", { name: /reacted with/ })).toHaveLength(
     1,
   );
+});
+
+async function registerReaderAccessory(
+  component: (props: ComposerAccessoryProps) => ReactElement | null,
+) {
+  const context = new Context();
+  const runtime = new PluginRuntime(context, async () => ({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerAccessory({
+        id: "reader-reveal-probe",
+        title: "Reader reveal probe",
+        placement: "reader",
+        component,
+      });
+    },
+  }));
+  const extensions = new ConversationService(context);
+  onTestFinished(async () => {
+    await runtime.dispose();
+    await context.fiber.dispose();
+  });
+  await act(async () => {
+    runtime.reconcile([
+      {
+        manifest: {
+          id: "test.reader-reveal",
+          name: "Reader reveal probe",
+          apiVersion: 1,
+        },
+        enabled: true,
+        source: "external",
+        revision: "one",
+        previous: null,
+        reloadable: true,
+        error: null,
+      },
+    ]);
+  });
+  return extensions;
+}
+
+async function openInboxRow(snippet: string) {
+  const row = await waitFor(() => {
+    const match = rows().find((candidate) =>
+      candidate.textContent?.includes(snippet),
+    );
+    if (!match) throw new Error(`Missing Inbox row containing "${snippet}"`);
+    return match;
+  });
+  fireEvent.click(within(row).getByRole("button", { name: /^Open / }));
+}
+
+it("exposes revealedReplyId on the reader slot's first render for an Inbox mention and omits it on an ordinary unread thread open", async () => {
+  const mentionSeen: (string | undefined)[] = [];
+  const mentionExtensions = await registerReaderAccessory((props) => {
+    mentionSeen.push(props.revealedReplyId);
+    return <span data-testid="reader-reveal-probe" />;
+  });
+  const h = fixture({ extensions: mentionExtensions });
+  const root = h.root;
+  if (!root) throw new Error("Missing root");
+  const mentionReply = message(h.alice, "room", "Please check this reply", 24, [
+    ["e", root.id, "", "reply"],
+    ["p", h.viewer.pubkey],
+  ]);
+  h.addEvent(mentionReply);
+  render(h.view);
+
+  await chooseFilter("Mentions", "Activity type");
+  await openInboxRow("Please check this reply");
+  await screen.findByTestId("reader-reveal-probe");
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("region", { name: "Thread messages" })
+        .querySelector(`[data-message-id="${mentionReply.id}"]`),
+    ).toHaveFocus(),
+  );
+  expect(mentionSeen.length).toBeGreaterThan(0);
+  expect(mentionSeen[0]).toBe(mentionReply.id);
+  expect(mentionSeen.at(-1)).toBe(mentionReply.id);
+
+  cleanup();
+
+  const threadSeen: (string | undefined)[] = [];
+  const threadExtensions = await registerReaderAccessory((props) => {
+    threadSeen.push(props.revealedReplyId);
+    return <span data-testid="reader-reveal-probe" />;
+  });
+  const plain = fixture({ extensions: threadExtensions });
+  render(plain.view);
+  await chooseFilter("Threads", "Activity type");
+  await openInboxRow("A thread update");
+  await screen.findByTestId("reader-reveal-probe");
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("region", { name: "Thread messages" })
+        .querySelector(`[data-message-id="${plain.reply.id}"]`),
+    ).toBeInTheDocument(),
+  );
+  expect(threadSeen.length).toBeGreaterThan(0);
+  expect(threadSeen.every((value) => value === undefined)).toBe(true);
+});
+
+it("updates revealedReplyId over time on the same mounted reader slot and keeps it set after placement", async () => {
+  const instances = new Set<object>();
+  const seen: (string | undefined)[] = [];
+  const extensions = await registerReaderAccessory((props) => {
+    const token = useRef<object | undefined>(undefined);
+    token.current ??= {};
+    instances.add(token.current);
+    seen.push(props.revealedReplyId);
+    return <span data-testid="reader-reveal-probe" />;
+  });
+
+  const h = fixture({ extensions });
+  const root = h.root;
+  if (!root) throw new Error("Missing root");
+  render(h.view);
+
+  await chooseFilter("Threads", "Activity type");
+  await openInboxRow("A thread update");
+  await screen.findByTestId("reader-reveal-probe");
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("region", { name: "Thread messages" })
+        .querySelector(`[data-message-id="${h.reply.id}"]`),
+    ).toBeInTheDocument(),
+  );
+  expect(instances.size).toBe(1);
+  expect(seen.length).toBeGreaterThan(0);
+  expect(seen.every((value) => value === undefined)).toBe(true);
+  const beforeMention = seen.length;
+
+  const mentionReply = message(
+    h.alice,
+    "room",
+    "Late mention in open thread",
+    24,
+    [
+      ["e", root.id, "", "reply"],
+      ["p", h.viewer.pubkey],
+    ],
+  );
+  h.addEvent(mentionReply);
+  act(() => h.emit([mentionReply]));
+  await chooseFilter("Mentions", "Activity type");
+  await openInboxRow("Late mention in open thread");
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("region", { name: "Thread messages" })
+        .querySelector(`[data-message-id="${mentionReply.id}"]`),
+    ).toHaveFocus(),
+  );
+
+  expect(instances.size).toBe(1);
+  expect(seen.slice(beforeMention)).toContain(mentionReply.id);
+  expect(seen.at(-1)).toBe(mentionReply.id);
 });

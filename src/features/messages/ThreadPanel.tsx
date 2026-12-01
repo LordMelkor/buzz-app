@@ -3008,6 +3008,13 @@ function ThreadMessages({
             set: setReaderArrangement,
           }}
           loaded={loaded}
+          revealedReplyId={
+            rootId &&
+            messageId !== rootId &&
+            (revealSelected || (!positionedVisit && navigation?.signal))
+              ? messageId
+              : undefined
+          }
           session={session}
           scope={scope}
           channelId={channelId}

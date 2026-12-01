@@ -1608,6 +1608,76 @@ it("reopens at the newest page after closing from a deep native placement", asyn
   reopened.dispose();
 });
 
+it("keeps a tail-ending placement's rows across reconnect and resume", async () => {
+  const history = Array.from({ length: 70 }, (_, index) => at(index + 1));
+  const target = history[45];
+  const newest = history[69];
+  assert.exists(target);
+  assert.exists(newest);
+  const latest = history.slice(60).map((reply) => reply.id);
+  const reconnectEdit = signed(author, {
+    kind: 40003,
+    content: "Reconnected newest",
+    created_at: 9_000,
+    tags: [["e", newest.id]],
+  });
+  const serve = serving(history);
+  let reconnecting = false;
+  const h = await setup((filter) => {
+    if (filter.ids?.includes(target.id)) return [target];
+    const threadCursor = filter.thread_cursor;
+    if (threadCursor !== undefined) {
+      const start = history.findIndex(
+        (event) =>
+          event.created_at > threadCursor ||
+          (event.created_at === threadCursor &&
+            event.id.localeCompare(filter.thread_cursor_id ?? "") > 0),
+      );
+      return start < 0 ? [] : history.slice(start, start + filter.limit);
+    }
+    const rows = serve(filter);
+    return reconnecting && filter.thread_window
+      ? [...rows, reconnectEdit]
+      : rows;
+  });
+  h.view.dispose();
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id);
+  const ids = (current: typeof h.view) =>
+    current.snapshot().replies.map((row) => row.id);
+
+  await view.refresh();
+  expect(ids(view)).toEqual(latest);
+  await h.session.read(
+    [{ kinds: [9, 40002], "#h": [channel], ids: [target.id], limit: 1 }],
+    { nativeRangeOnly: true },
+  );
+  expect(
+    await view.placeAtReply?.(target.id, new AbortController().signal),
+  ).toBe(true);
+  expect(view.snapshot().anchored).toBeFalsy();
+  const placed = ids(view);
+  expect(placed).toEqual(history.slice(20).map((reply) => reply.id));
+
+  reconnecting = true;
+  h.traffic.state({ status: "retrying", routes: [] });
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  await vi.waitFor(() => {
+    const replies = view.snapshot().replies;
+    expect(replies.some((row) => row.content === "Reconnected newest")).toBe(
+      true,
+    );
+    expect(replies.map((row) => row.id)).toEqual(placed);
+  });
+  view.dispose();
+
+  const reopened = h.session.thread(channel, root.id);
+  expect(ids(reopened)).toEqual(placed);
+  reopened.dispose();
+});
+
 it("repairs both edges of an aged deep window after interrupted replay and reopens at latest", async () => {
   const history = Array<RelayEvent | undefined>(2700);
   const replyAt = (index: number) => (history[index] ??= at(index + 1));

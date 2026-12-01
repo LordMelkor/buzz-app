@@ -245,7 +245,9 @@ export type ComposerAccessoryProps = Readonly<{
   onFocusedRemoval?: (() => void) | undefined;
   /** Reader placement only. Chronological replies available in this reader. */
   loaded?: readonly ChannelMessage[] | undefined;
-  /** Reader placement only. An empty list filters out all replies; null restores Buzz order.
+  /** Reader placement only. Reply id this visit reveals, if any. */
+  revealedReplyId?: string | undefined;
+  /** Reader placement only. An empty list shows no replies; null restores Buzz order.
    * A held reply keeps its position while partly visible and is brought into view otherwise. */
   arrange?:
     | ((list: ReaderList | null, options?: { hold?: string }) => boolean)
