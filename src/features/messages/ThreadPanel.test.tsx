@@ -20,10 +20,11 @@ import { DayDivider } from "./MessageTimestamp";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
 import { createRelaySession, type RelaySession } from "../relay/session";
-import type { RelayEvent } from "../relay/events";
+import type { ReadFilter, RelayEvent } from "../relay/events";
+import type { LiveCallbacks } from "../relay/live";
 import type { ReadStateSigning } from "../relay/read-state-host";
 import { readJournal, type ReadJournal } from "../relay/read-state-storage";
-import { keypair, message, metadata, roster } from "../relay/testing";
+import { keypair, message, metadata, roster, signed } from "../relay/testing";
 import {
   decodeReadState,
   signReadState,
@@ -34,6 +35,7 @@ import type { JsonValue } from "../navigation/targets";
 import { createNavigationController } from "../navigation/controller";
 import { createMemoryHistory } from "../navigation/history";
 import type { ThreadSnapshot, ThreadView } from "../relay/threads";
+import { threadBinding } from "../relay/thread-window";
 import type {
   ChannelList,
   ChannelMessage,
@@ -3905,4 +3907,403 @@ it("reveals a completed step selected by an exact thread link", async () => {
   expect(
     screen.getByRole("button", { name: /Collapse activity history/ }),
   ).toBeVisible();
+});
+
+async function threadSessionHarness(options?: { exactTarget?: boolean }) {
+  const origin = "https://relay.example";
+  const channel = "00000000-0000-0000-0000-000000000000";
+  const self = keypair();
+  const relay = keypair();
+  const alice = keypair();
+  const rootEvent = message(alice, channel, "root", 1);
+  const replies = Array.from({ length: 70 }, (_, index) =>
+    message(alice, channel, `reply ${index}`, 100 + index, [
+      ["e", rootEvent.id, "", "reply"],
+    ]),
+  );
+  const serverExtra: RelayEvent[] = [];
+  const target = replies[5];
+  if (!target) throw new Error("Missing anchor reply");
+  let traffic: LiveCallbacks | undefined;
+
+  const allReplies = () => [...replies, ...serverExtra];
+  const answerFilter = async (
+    filter: ReadFilter,
+  ): Promise<readonly RelayEvent[]> => {
+    if (filter.ids) {
+      return [rootEvent, ...allReplies()].filter((event) =>
+        filter.ids?.includes(event.id),
+      );
+    }
+    if (filter.kinds && !filter.kinds.includes(9)) return [];
+    const cursor = filter.thread_cursor;
+    if (cursor !== undefined) {
+      return allReplies()
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .filter(
+          (event) =>
+            event.created_at > cursor ||
+            (event.created_at === cursor &&
+              event.id > (filter.thread_cursor_id ?? "")),
+        )
+        .slice(0, filter.limit);
+    }
+    const eligible = allReplies()
+      .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+      .filter(
+        (event) =>
+          filter.until === undefined ||
+          event.created_at < filter.until ||
+          (event.created_at === filter.until &&
+            event.id > (filter.before_id ?? "")),
+      );
+    const page = eligible.slice(0, filter.limit);
+    if (!filter.thread_window) return page;
+    const last = page.at(-1);
+    const next_cursor =
+      last && eligible.length > page.length
+        ? { created_at: last.created_at, id: last.id }
+        : null;
+    return [
+      ...page,
+      signed(relay, {
+        kind: 39007,
+        tags: [
+          ["d", await threadBinding(filter, origin, self.pubkey)],
+          ["h", channel],
+          ["e", rootEvent.id],
+        ],
+        content: JSON.stringify({
+          version: 1,
+          direction: "older",
+          has_more: next_cursor !== null,
+          next_cursor,
+        }),
+      }),
+    ];
+  };
+
+  const owner = createRelaySession({
+    scope: origin,
+    viewer: self.pubkey,
+    relayAuthor: relay.pubkey,
+    query: async (filters) =>
+      (await Promise.all(filters.map(answerFilter))).flat(),
+    media: () => undefined,
+    subscribe(callbacks) {
+      traffic = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  onTestFinished(owner.dispose);
+
+  let activeView: ThreadView | undefined;
+  const originalThread = owner.session.thread.bind(owner.session);
+  const session = Object.assign(
+    Object.create(Object.getPrototypeOf(owner.session)),
+    owner.session,
+    {
+      thread: ((...args: Parameters<RelaySession["thread"]>) => {
+        const view = originalThread(...args);
+        activeView = view;
+        return view;
+      }) as RelaySession["thread"],
+    },
+  ) as RelaySession;
+
+  messagesHarness();
+
+  if (!traffic) throw new Error("Missing live callbacks");
+  const live = traffic;
+  live.state({ status: "connected", routes: [] });
+  live.established(channel);
+  live.receive([
+    rootEvent,
+    roster(relay, channel, [self.pubkey, alice.pubkey]),
+  ]);
+
+  const exactTarget = options?.exactTarget === true;
+  let linkOpened = false;
+  const linkNavigation: PageNavigation | undefined = exactTarget
+    ? {
+        ...ordinaryNavigation(),
+        target: {
+          version: 1,
+          kind: "conversation",
+          channelId: channel,
+          messageId: target.id,
+          threadRootId: rootEvent.id,
+          scope: { viewer: self.pubkey, communityOrigin: origin },
+        },
+        complete: () => {
+          linkOpened = true;
+          return true;
+        },
+      }
+    : undefined;
+  if (exactTarget) layOutRows([target.id]);
+  render(
+    <ThreadPanel
+      active
+      session={session}
+      scope="scope"
+      channelName="General"
+      channelId={channel}
+      messageId={exactTarget ? target.id : rootEvent.id}
+      navigation={linkNavigation}
+      close={vi.fn()}
+      onOpenLink={() => false}
+    />,
+  );
+  await waitFor(() => expect(activeView?.snapshot().status).toBe("ready"));
+  if (!activeView) throw new Error("Missing thread view");
+  const view = activeView;
+
+  const readNewestRange = async (nativeRangeOnly = true) => {
+    await act(async () => {
+      await owner.session.read(
+        [
+          {
+            kinds: [9],
+            "#h": [channel],
+            "#e": [rootEvent.id],
+            thread_window: true,
+            limit: 200,
+          },
+        ],
+        nativeRangeOnly ? { nativeRangeOnly: true } : undefined,
+      );
+    });
+  };
+
+  return {
+    channel,
+    alice,
+    rootEvent,
+    target,
+    replies,
+    serverExtra,
+    traffic: live,
+    owner,
+    view,
+    opened: () => linkOpened,
+    readNewestRange,
+  };
+}
+
+async function anchoredSessionHarness() {
+  const h = await threadSessionHarness();
+  if (!h.view.placeAtReply) throw new Error("Missing anchored view");
+  const placeAtReply = h.view.placeAtReply;
+  await act(async () => {
+    await h.owner.session.read(
+      [{ ids: [h.target.id], "#h": [h.channel], limit: 1 }],
+      { nativeRangeOnly: true },
+    );
+    const placed = await placeAtReply(
+      h.target.id,
+      new AbortController().signal,
+    );
+    expect(placed).toBe(true);
+  });
+  expect(h.view.snapshot().anchored).toBe(true);
+  const scroller = document.querySelector(
+    "[data-message-scroller]",
+  ) as HTMLElement;
+  act(() => {
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+  });
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  return h;
+}
+
+it("keeps the new-message count at zero when a nativeRangeOnly read runs after an unanchored link open whose newest reply was already on the relay", async () => {
+  const h = await threadSessionHarness({ exactTarget: true });
+  const newest = h.replies.at(-1);
+  const middle = h.replies[40];
+  if (!newest || !middle) throw new Error("Missing thread replies");
+  expect(h.view.snapshot().target?.id).toBe(h.target.id);
+  expect(h.view.snapshot().anchored).toBe(false);
+  expect(h.view.snapshot().replies.some((item) => item.id === newest.id)).toBe(
+    true,
+  );
+  expect(h.view.snapshot().replies.some((item) => item.id === middle.id)).toBe(
+    false,
+  );
+  await waitFor(() => expect(h.opened()).toBe(true));
+  const scroller = document.querySelector(
+    "[data-message-scroller]",
+  ) as HTMLElement;
+  act(() => {
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+  });
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+
+  await h.readNewestRange(true);
+  expect(h.view.snapshot().anchored).toBe(false);
+  expect(h.view.snapshot().loaded?.some((item) => item.id === middle.id)).toBe(
+    true,
+  );
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+});
+
+it("does not raise the new-message count when a nativeRangeOnly read brings newer rows on an anchored view", async () => {
+  const h = await anchoredSessionHarness();
+  const serverOnly = message(h.alice, h.channel, "server newer", 200, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  h.serverExtra.push(serverOnly);
+
+  await h.readNewestRange(true);
+  expect(
+    h.view.snapshot().loaded?.some((item) => item.id === serverOnly.id),
+  ).toBe(true);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+});
+
+it("counts a live reply while placed without counting historical rows revealed by newer paging", async () => {
+  const h = await anchoredSessionHarness();
+  const live = message(h.alice, h.channel, "live while placed", 210, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  act(() => {
+    h.traffic.receive([live], { phase: "live", channelId: h.channel });
+  });
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+
+  await act(async () => {
+    await h.view.loadNewer?.();
+  });
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "1 new message" }));
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+});
+
+it("counts two outage replies delivered in a reconnect replay batch while placed", async () => {
+  const h = await anchoredSessionHarness();
+  const first = message(h.alice, h.channel, "outage replay 1", 211, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  const second = message(h.alice, h.channel, "outage replay 2", 212, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  act(() => {
+    h.traffic.receive([first, second], {
+      phase: "replay",
+      channelId: h.channel,
+    });
+  });
+  expect(screen.getByRole("button", { name: "2 new messages" })).toBeVisible();
+
+  await act(async () => {
+    await h.view.loadNewer?.();
+  });
+  expect(screen.getByRole("button", { name: "2 new messages" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "2 new messages" }));
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+});
+
+it("counts a reply delivered live and then by a nativeRangeOnly read once", async () => {
+  const h = await anchoredSessionHarness();
+  const both = message(h.alice, h.channel, "both live-then-read", 220, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  h.serverExtra.push(both);
+
+  act(() => {
+    h.traffic.receive([both], { phase: "live", channelId: h.channel });
+  });
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+  await h.readNewestRange(true);
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+});
+
+it("counts a reply delivered by a nativeRangeOnly read and then live once, only on the live delivery", async () => {
+  const h = await anchoredSessionHarness();
+  const both = message(h.alice, h.channel, "both read-then-live", 220, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  h.serverExtra.push(both);
+
+  await h.readNewestRange(true);
+  expect(h.view.snapshot().loaded?.some((item) => item.id === both.id)).toBe(
+    true,
+  );
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+
+  act(() => {
+    h.traffic.receive([both], { phase: "live", channelId: h.channel });
+  });
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+});
+
+it("does not let a marked read advance the arrival watermark before two replayed outage replies arrive", async () => {
+  const h = await anchoredSessionHarness();
+  const earlier = message(h.alice, h.channel, "outage earlier", 210, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  const later = message(h.alice, h.channel, "outage later", 215, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  h.serverExtra.push(earlier, later);
+
+  await h.readNewestRange(true);
+  expect(h.view.snapshot().loaded?.some((item) => item.id === earlier.id)).toBe(
+    true,
+  );
+  expect(h.view.snapshot().loaded?.some((item) => item.id === later.id)).toBe(
+    true,
+  );
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+
+  act(() => {
+    h.traffic.receive([earlier, later], {
+      phase: "replay",
+      channelId: h.channel,
+    });
+  });
+  expect(screen.getByRole("button", { name: "2 new messages" })).toBeVisible();
+});
+
+it("does not count a row that host newer paging already reached after the placement cursor drops", async () => {
+  const h = await anchoredSessionHarness();
+  const pagedNewest = message(h.alice, h.channel, "paged newest", 170, [
+    ["e", h.rootEvent.id, "", "reply"],
+  ]);
+  h.serverExtra.push(pagedNewest);
+
+  for (let step = 0; step < 5 && h.view.snapshot().anchored; step++) {
+    await act(async () => {
+      await h.view.loadNewer?.();
+    });
+  }
+  expect(h.view.snapshot().anchored).toBe(false);
+  expect(
+    h.view.snapshot().replies.some((item) => item.id === pagedNewest.id),
+  ).toBe(true);
+
+  const scroller = document.querySelector(
+    "[data-message-scroller]",
+  ) as HTMLElement;
+  act(() => {
+    scroller.scrollTop = scroller.scrollHeight;
+    fireEvent.scroll(scroller);
+  });
+  act(() => {
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+  });
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+
+  await h.readNewestRange(false);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
 });
