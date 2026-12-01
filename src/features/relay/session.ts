@@ -346,7 +346,11 @@ export function createRelaySession(
     nativeRangeOnly?: boolean | undefined;
   }>(4096, 8 * 1024 * 1024);
   const observations = new Set<
-    (events: readonly RelayEvent[], marked?: ReadonlySet<string>) => void
+    (
+      events: readonly RelayEvent[],
+      marked?: ReadonlySet<string>,
+      phase?: "replay" | "live",
+    ) => void
   >();
   const incomingListeners = new Set<IncomingListener>();
   const liveEventListeners = new Set<LiveListener>();
@@ -1047,7 +1051,7 @@ export function createRelaySession(
         if (channelTraffic) channels.accept(visible);
         for (const listener of observations) {
           if (closed || epoch !== accessEpoch) return;
-          listener(visible, marked);
+          listener(visible, marked, incomingPhase);
         }
       },
       visible.length,

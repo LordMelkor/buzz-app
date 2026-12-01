@@ -71,6 +71,8 @@ export type ThreadSnapshot = Readonly<{
   root: ChannelMessage | undefined;
   replies: readonly ChannelMessage[];
   loaded?: readonly ChannelMessage[];
+  /** Folded replies delivered on the live stream or reconnect replay. */
+  live?: readonly ChannelMessage[] | undefined;
   anchored?: boolean;
   error: string | undefined;
   /** Continuation is possible, not a claim about total thread size or exhaustion. */
@@ -262,6 +264,7 @@ export function createThreadView({
   let remote: readonly RelayEvent[] = [];
   let remoteIds = new Set<string>();
   const marked = new Set<string>();
+  const liveIds = new Set<string>();
   let staged: readonly RelayEvent[] = [];
   let selectionStaged: readonly RelayEvent[] = [];
   let selectionController: AbortController | undefined;
@@ -565,6 +568,15 @@ export function createThreadView({
       previousLoaded.every((row, index) => row === foldedReplies[index])
         ? previousLoaded
         : Object.freeze(foldedReplies);
+    const nextLive = liveIds.size
+      ? loaded.filter((row) => liveIds.has(row.id))
+      : [];
+    const live = !nextLive.length
+      ? undefined
+      : snapshot.live?.length === nextLive.length &&
+          snapshot.live.every((row, index) => row === nextLive[index])
+        ? snapshot.live
+        : Object.freeze(nextLive);
     let nextReplies = [...loaded];
     if (mode !== "legacy" && !subthreadId) {
       nextReplies = nextReplies.filter(
@@ -612,6 +624,7 @@ export function createThreadView({
       root: nextRoot,
       replies,
       loaded,
+      live,
       anchored: placement?.upper !== undefined,
       resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
@@ -626,6 +639,7 @@ export function createThreadView({
       remote = [];
       remoteIds.clear();
       marked.clear();
+      liveIds.clear();
       staged = [];
       rootId = undefined;
       cursor = undefined;
@@ -653,16 +667,30 @@ export function createThreadView({
     }
     return true;
   }
-  function receive(events: readonly RelayEvent[], marks?: ReadonlySet<string>) {
+  function receive(
+    events: readonly RelayEvent[],
+    marks?: ReadonlySet<string>,
+    phase?: "replay" | "live",
+  ) {
     if (disposed || !canAccess() || (!rootId && !exact)) return;
     let cleared = false;
     for (const { id } of events)
       if (!marks?.has(id) && marked.delete(id)) cleared = true;
     const fresh = events.filter(({ id }) => !remoteIds.has(id));
     const incoming = fresh.length ? related(fresh) : [];
-    if (!incoming.length && !cleared) return;
+    const live =
+      phase && rootId
+        ? events.filter(
+            (event) =>
+              isThreadContent(event) &&
+              isReply(event) &&
+              !liveIds.has(event.id),
+          )
+        : [];
+    if (!incoming.length && !cleared && !live.length) return;
     if (incoming.length && !retain(union(remote, incoming))) return;
     for (const { id } of incoming) if (marks?.has(id)) marked.add(id);
+    for (const { id } of live) liveIds.add(id);
     publish();
     advance();
   }
@@ -733,6 +761,7 @@ export function createThreadView({
     if (exact) targetStatus = "loading";
     if (clear || !canAccess()) {
       remote = [];
+      liveIds.clear();
       staged = [];
       rootId = undefined;
       cursor = undefined;

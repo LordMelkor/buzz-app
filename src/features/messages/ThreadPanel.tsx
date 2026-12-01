@@ -190,10 +190,46 @@ function countsArrivals(snapshot: ThreadSnapshot) {
   );
 }
 
-function arrivalReplies(snapshot: ThreadSnapshot) {
-  return snapshot.anchored
-    ? (snapshot.loaded ?? snapshot.replies)
+type ArrivalBaseline = Readonly<{
+  ids: ReadonlySet<string>;
+  latestCreatedAt: number;
+  complete: boolean;
+}>;
+
+/** Decides how many arrivals a snapshot adds and returns the next baseline.
+ * On an anchored view only live or replay rows count; read-only rows stay out
+ * of the baseline so a later live copy still counts once. */
+function countNewArrivals(
+  previous: ArrivalBaseline,
+  snapshot: ThreadSnapshot,
+): { arrivals: number; next: ArrivalBaseline } {
+  if (!countsArrivals(snapshot)) return { arrivals: 0, next: previous };
+  const live = snapshot.live ?? [];
+  const rows = snapshot.anchored
+    ? previous.complete
+      ? live
+      : [...snapshot.replies, ...live]
     : snapshot.replies;
+  const fresh = rows.filter((reply) => !previous.ids.has(reply.id));
+  if (!fresh.length && previous.complete)
+    return { arrivals: 0, next: previous };
+  const arrivals = previous.complete
+    ? fresh.filter((reply) => reply.createdAt >= previous.latestCreatedAt)
+        .length
+    : 0;
+  const ids = new Set(previous.ids);
+  for (const reply of fresh) ids.add(reply.id);
+  return {
+    arrivals,
+    next: {
+      ids,
+      latestCreatedAt: Math.max(
+        previous.latestCreatedAt,
+        ...fresh.map((reply) => reply.createdAt),
+      ),
+      complete: true,
+    },
+  };
 }
 
 /** The ids of the folded group, activity or relayed, that holds a reply. */
@@ -1033,14 +1069,10 @@ function ThreadMessages({
   const jumpTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const repliesForArrivals = arrivalReplies(snapshot);
-  const previousReplies = useRef({
-    ids: new Set(repliesForArrivals.map((reply) => reply.id)),
-    latestCreatedAt: Math.max(
-      0,
-      ...repliesForArrivals.map((reply) => reply.createdAt),
-    ),
-    complete: countsArrivals(snapshot),
+  const previousReplies = useRef<ArrivalBaseline>({
+    ids: new Set(),
+    latestCreatedAt: 0,
+    complete: false,
   });
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [newMessageCount, setNewMessageCount] = useState(0);
@@ -1687,31 +1719,16 @@ function ThreadMessages({
       void view.loadMore();
   }, [view, snapshot, ordered]);
   useLayoutEffect(() => {
-    const previous = previousReplies.current;
-    const complete = countsArrivals(snapshot);
-    // Initial traversal has no baseline. Once complete, retain the last
-    // observed replies through reconnect loading so recovery can reconcile them.
-    if (!complete && !previous.complete) return;
-    const arrivals =
-      complete && previous.complete
-        ? repliesForArrivals.filter(
-            (reply) =>
-              !previous.ids.has(reply.id) &&
-              reply.createdAt >= previous.latestCreatedAt,
-          ).length
-        : 0;
-    if (complete)
-      previousReplies.current = {
-        ids: new Set(repliesForArrivals.map((reply) => reply.id)),
-        latestCreatedAt: Math.max(
-          previous.latestCreatedAt,
-          ...repliesForArrivals.map((reply) => reply.createdAt),
-        ),
-        complete: true,
-      };
+    // Initial traversal has no baseline. Once complete, retain observed IDs
+    // and watermark through reconnect loading so recovery can reconcile them.
+    const { arrivals, next } = countNewArrivals(
+      previousReplies.current,
+      snapshot,
+    );
+    previousReplies.current = next;
     if (arrivals > 0 && !follow.current)
       setNewMessageCount((count) => count + arrivals);
-  }, [repliesForArrivals, snapshot]);
+  }, [snapshot]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Rendered rows/profiles change scroll height; sending is explicit navigation intent.
   useLayoutEffect(() => {
     const element = scroller.current;
@@ -3225,7 +3242,10 @@ function ThreadMessages({
               ]),
             }));
             // Never count this composer's own send as a new arrival.
-            previousReplies.current.ids.add(id);
+            previousReplies.current = {
+              ...previousReplies.current,
+              ids: new Set([...previousReplies.current.ids, id]),
+            };
             if (selectedParent)
               setExpanded(
                 (current) =>
