@@ -40,6 +40,7 @@ import type {
   ChannelSummary,
 } from "../relay/contracts";
 import { formatPublicKey } from "../../shared/identity/public-key";
+import type { ReaderList } from "../conversation/contracts";
 import { ConversationService } from "../conversation/service";
 import { PluginRuntime } from "../../plugins/runtime";
 
@@ -3905,4 +3906,196 @@ it("reveals a completed step selected by an exact thread link", async () => {
   expect(
     screen.getByRole("button", { name: /Collapse activity history/ }),
   ).toBeVisible();
+});
+
+/** Lays out rendered replies in DOM order, 2,000 px apart and 500 px tall. */
+function layOutRenderedReplies() {
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "getBoundingClientRect",
+  );
+  Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value(this: HTMLElement) {
+      const reply = this.closest<HTMLElement>("ol [data-message-id]");
+      if (!reply) return new DOMRect(0, 0, 500, 600);
+      const scroller = reply.closest<HTMLElement>("[data-message-scroller]");
+      const rows = scroller
+        ? [...scroller.querySelectorAll<HTMLElement>("ol [data-message-id]")]
+        : [];
+      const index = rows.indexOf(reply);
+      if (index < 0) return new DOMRect(0, 0, 500, 600);
+      return new DOMRect(
+        0,
+        index * 2000 - (scroller?.scrollTop ?? 0),
+        500,
+        500,
+      );
+    },
+  });
+  onTestFinished(() => {
+    if (original) {
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+        original,
+      );
+    } else {
+      delete (HTMLElement.prototype as Partial<HTMLElement>)
+        .getBoundingClientRect;
+    }
+  });
+}
+
+async function readerOrderHarness(initialReplies: ChannelMessage[]) {
+  layOutRenderedReplies();
+  const h = messagesHarness();
+  h.resize(12000);
+  h.snapshot.replies = initialReplies;
+  let pending: ReaderList | undefined;
+  let accepted = false;
+  const context = new Context();
+  const runtime = new PluginRuntime(context, async () => ({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerAccessory({
+        id: "reader-order",
+        title: "Reader order",
+        placement: "reader",
+        component: ({ arrange }) => (
+          <button
+            type="button"
+            onClick={() => {
+              accepted = pending ? (arrange?.(pending) ?? false) : false;
+            }}
+          >
+            Apply list
+          </button>
+        ),
+      });
+    },
+  }));
+  onTestFinished(async () => {
+    await runtime.dispose();
+    await context.fiber.dispose();
+  });
+  Object.assign(h.props, { extensions: new ConversationService(context) });
+  h.render();
+  await act(async () => {
+    runtime.reconcile([
+      {
+        manifest: { id: "test.reader", name: "Reader fixture", apiVersion: 1 },
+        enabled: true,
+        source: "external",
+        revision: "one",
+        previous: null,
+        reloadable: true,
+        error: null,
+      },
+    ]);
+  });
+  const applyButton = await screen.findByRole("button", { name: "Apply list" });
+  const applyList = (list: ReaderList) => {
+    pending = list;
+    accepted = false;
+    fireEvent.click(applyButton);
+    expect(accepted).toBe(true);
+  };
+  return { h, applyList };
+}
+
+it("keeps the live new-message count across the empty start call before an Oldest list", async () => {
+  const r1 = { ...threadReply("1", row.id), createdAt: 2 };
+  const r2 = { ...threadReply("2", row.id), createdAt: 3 };
+  const r3 = { ...threadReply("3", row.id), createdAt: 4 };
+  const live = { ...threadReply("4", row.id), createdAt: 5 };
+  const { h, applyList } = await readerOrderHarness([r1, r2, r3]);
+
+  h.scroll(0);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+
+  h.snapshot.replies = [r1, r2, r3, live];
+  h.render();
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+
+  applyList({ ids: [], direction: "ascending" });
+  applyList({ ids: [r1.id, r2.id, r3.id, live.id], direction: "ascending" });
+
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+});
+
+it("keeps the live new-message count across the empty start call before an Oldest list after an own send", async () => {
+  const r1 = { ...threadReply("1", row.id), createdAt: 2 };
+  const r2 = { ...threadReply("2", row.id), createdAt: 3 };
+  const r3 = { ...threadReply("3", row.id), createdAt: 4 };
+  const ownReply: ChannelMessage = {
+    ...threadReply("4", row.id),
+    id: "own-reply",
+    authorId: viewer,
+    content: "own reply",
+    createdAt: 5,
+  };
+  const live = { ...threadReply("5", row.id), createdAt: 6 };
+  const { h, applyList } = await readerOrderHarness([r1, r2, r3]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Send fixture reply" }));
+  h.snapshot.replies = [r1, r2, r3, ownReply];
+  h.render();
+  expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+
+  h.scroll(0);
+  expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+
+  h.snapshot.replies = [r1, r2, r3, ownReply, live];
+  h.render();
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+
+  applyList({ ids: [], direction: "ascending" });
+  applyList({
+    ids: [r1.id, r2.id, r3.id, ownReply.id, live.id],
+    direction: "ascending",
+  });
+
+  expect(screen.getByRole("button", { name: "1 new message" })).toBeVisible();
+});
+
+it("never shows Jump to latest when picking Newest with no count, even during the empty commit", async () => {
+  const r1 = { ...threadReply("1", row.id), createdAt: 2 };
+  const r2 = { ...threadReply("2", row.id), createdAt: 3 };
+  const r3 = { ...threadReply("3", row.id), createdAt: 4 };
+  const { h, applyList } = await readerOrderHarness([r1, r2, r3]);
+
+  const jump = () => screen.queryByRole("button", { name: "Jump to latest" });
+  expect(jump()).toBeNull();
+
+  const jumpContainer = h.element
+    .querySelector("[data-jump-to-latest]")
+    ?.closest<HTMLElement>("[data-visible]");
+  if (!jumpContainer) throw new Error("Missing Jump to latest container");
+  expect(jumpContainer.dataset.visible).toBe("false");
+
+  let showedJump = false;
+  const recordVisibility = (records: MutationRecord[] = []) => {
+    if (
+      jumpContainer.dataset.visible === "true" ||
+      records.some((record) => record.oldValue === "true")
+    )
+      showedJump = true;
+  };
+  const observer = new MutationObserver(recordVisibility);
+  observer.observe(jumpContainer, {
+    attributes: true,
+    attributeFilter: ["data-visible"],
+    attributeOldValue: true,
+  });
+  onTestFinished(() => observer.disconnect());
+
+  applyList({ ids: [], direction: "descending" });
+  recordVisibility(observer.takeRecords());
+  expect(jump()).toBeNull();
+
+  applyList({ ids: [r3.id, r2.id, r1.id], direction: "descending" });
+  recordVisibility(observer.takeRecords());
+  expect(jump()).toBeNull();
+  expect(showedJump).toBe(false);
 });
