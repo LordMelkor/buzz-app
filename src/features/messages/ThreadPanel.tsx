@@ -2018,7 +2018,7 @@ function ThreadMessages({
     }
     if (jumpingToLatest.current) {
       setShowJumpToLatest(false);
-    } else {
+    } else if (ordered?.ids.length !== 0) {
       const latest = latestInView(element);
       setShowJumpToLatest(!latest);
       if (latest) setNewMessageCount(0);
