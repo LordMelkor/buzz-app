@@ -2,6 +2,12 @@ import { gitScope } from "./git-scope";
 import { samePluginRelease } from "./same-release";
 import { managedBy } from "./managed";
 import type { PluginManager } from "./manager";
+import {
+  sharedPluginUpdateChecks,
+  pluginUpdateCheck,
+  type PluginUpdateChecks,
+} from "./update-checks";
+import type { PluginInfo } from "./types";
 import type { ImportPreview } from "./types";
 
 export type GitUpdateSource = {
@@ -10,9 +16,12 @@ export type GitUpdateSource = {
   path: string;
   commit?: string;
 };
+/** A folder install updates from the folder it was installed from. */
+export type FolderUpdateSource = { root: string; path: string };
+export type PluginUpdateSource = GitUpdateSource | FolderUpdateSource;
 export type PluginUpdate = {
   id: string;
-  source: GitUpdateSource;
+  source: PluginUpdateSource;
   installedRevision: string;
   installedPublisher: string | null;
   installedEnabled: boolean;
@@ -35,6 +44,7 @@ export function updateFailure({
   error = "",
   source,
 }: Pick<PluginUpdate, "error" | "source">): string | undefined {
+  if ("root" in source) return;
   if (
     /repository not found|repository '[^']*' not found|does not appear to be a git repository/i.test(
       error,
@@ -211,21 +221,29 @@ type ActiveUpdateReview = {
   update: PluginUpdate;
 };
 
-export function pluginUpdateSource(plugins: PluginManager, id: string) {
+export function pluginUpdateSource(
+  plugins: PluginManager,
+  id: string,
+): PluginUpdateSource | undefined {
   const { configuration } = plugins.snapshot();
   if (configuration.status !== "ready") return;
   const plugin = configuration.catalog.plugins.find(
     (p) => p.manifest.id === id,
   );
   const saved = plugin?.updateSource;
+  // Folder and Git installs follow the same opt-in and per-plugin switch.
   if (
     plugin?.source !== "external" ||
     !plugin.manifest.updates ||
     !(plugin.updateChecks ?? plugin.manifest.updates.defaultEnabled) ||
     !saved ||
-    !("repository" in saved)
+    "url" in saved
   )
     return;
+  if ("root" in saved)
+    return managedBy(configuration.managed, id)
+      ? undefined
+      : { root: saved.root, path: saved.path };
   const managed = managedBy(configuration.managed, id)?.entry;
   if (managed && "url" in managed) return;
   return managed
@@ -242,15 +260,18 @@ export function pluginUpdateSource(plugins: PluginManager, id: string) {
       };
 }
 
-export const updateSourceKey = (source: GitUpdateSource) =>
-  JSON.stringify([
-    source.repository,
-    source.reference,
-    source.path,
-    source.commit,
-  ]);
+export const updateSourceKey = (source: PluginUpdateSource) =>
+  JSON.stringify(
+    "root" in source
+      ? ["folder", source.root, source.path]
+      : [source.repository, source.reference, source.path, source.commit],
+  );
+
+const gitSource = (source: PluginUpdateSource | undefined) =>
+  source && "repository" in source ? source : undefined;
 
 const MAX_RETAINED_UPDATE_QUEUES = 50;
+const FOLDER_READ_WAIT_MS = 15_000;
 const MAX_RETAINED_UPDATE_REQUESTS = 1024;
 const MAX_RETAINED_UPDATE_OWNERS = 16;
 
@@ -267,6 +288,7 @@ export function createPluginUpdates(
   authorizeGit: (
     repository: string,
   ) => Promise<{ repository: string; token: string } | null>,
+  online: () => boolean = () => true,
 ) {
   const ownerId = crypto.randomUUID() as PluginUpdateOwnerId;
   const lifetime = { ownerId, retired: false };
@@ -276,10 +298,32 @@ export function createPluginUpdates(
   let refreshing: Promise<PluginUpdateSnapshot> | undefined;
   let lastCallerRefresh: number | undefined;
   let retry = false;
+  let forceNext = false;
+  const checked = new Map<string, { identity: string; at: number }>();
+  let observedChecks: PluginUpdateChecks | undefined;
+  let unsubscribeChecks = () => {};
   let checking = false;
+  // Saved-folder reads in flight. They stay out of the shared status so a
+  // slow volume never blocks Git updates; explicit waits are bounded.
+  const folderReads = new Set<Promise<void>>();
+  // Reads that still hold back a batch of update notices; a hung read
+  // stops counting after the same bound as the explicit waits.
+  const countedFolderReads = new Map<
+    Promise<void>,
+    ReturnType<typeof setTimeout>
+  >();
+  const allFolderReads = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      // A read already past its bound doesn't make later callers wait again.
+      Promise.all([...countedFolderReads.keys()]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, FOLDER_READ_WAIT_MS);
+      }),
+    ]).then(() => clearTimeout(timer));
+  };
   let lastCheck: number | undefined;
   let lastSources = "";
-  let lastErrors = false;
   let freshnessTimer: ReturnType<typeof setTimeout> | undefined;
   let revision = 0;
   const dismissed = new Set<string>();
@@ -323,6 +367,15 @@ export function createPluginUpdates(
         )
       : "";
   };
+  const hasGitSources = () => {
+    const { configuration } = plugins.snapshot();
+    return (
+      configuration.status === "ready" &&
+      configuration.catalog.plugins.some((plugin) =>
+        gitSource(pluginUpdateSource(plugins, plugin.manifest.id)),
+      )
+    );
+  };
   const getEligibleCount = () => {
     const { configuration } = plugins.snapshot();
     return configuration.status === "ready"
@@ -356,19 +409,29 @@ export function createPluginUpdates(
       ? `The update was installed, but activation failed: ${activation.error ?? "Unknown activation error"}`
       : undefined;
   };
+  const freshnessAt = () =>
+    lastCheck === undefined
+      ? undefined
+      : Math.min(
+          lastCheck,
+          ...[...checked]
+            .filter(([id]) => pluginUpdateSource(plugins, id))
+            .map(([, value]) => value.at),
+        );
   const snapshotStatus = (): PluginUpdateStatus => {
     const { configuration } = plugins.snapshot();
     if (closed || !plugins.imports || configuration.status !== "ready")
       return "unavailable";
     if (checking) return "checking";
     if (!getEligibleCount()) return "disabled";
+    const at = freshnessAt();
     if (
-      lastCheck === undefined ||
-      Date.now() - lastCheck >= 3_600_000 ||
+      at === undefined ||
+      Date.now() - at >= 3_600_000 ||
       getSources() !== lastSources
     )
       return "stale";
-    return lastErrors ? "error" : "fresh";
+    return updates.some((update) => update.error) ? "error" : "fresh";
   };
   const makeSnapshot = (): PluginUpdateSnapshot => {
     return freezeSnapshot({
@@ -412,6 +475,14 @@ export function createPluginUpdates(
     refreshPublicSnapshot();
     notify();
   };
+  function installed(id: string): PluginInfo | undefined {
+    const { configuration } = plugins.snapshot();
+    return configuration.status === "ready"
+      ? configuration.catalog.plugins.find(
+          (plugin) => plugin.manifest.id === id,
+        )
+      : undefined;
+  }
   function current(update: PluginUpdate) {
     const { configuration } = plugins.snapshot();
     const plugin =
@@ -431,7 +502,90 @@ export function createPluginUpdates(
     );
   }
   const prune = () => {
-    const next = updates.filter(current);
+    const results = observedChecks?.snapshot() ?? {};
+    const records = [...updates];
+    const { configuration } = plugins.snapshot();
+    if (configuration.status === "ready") {
+      for (const plugin of configuration.catalog.plugins) {
+        const id = plugin.manifest.id;
+        const source = pluginUpdateSource(plugins, id);
+        const result = pluginUpdateCheck(results, plugin, source);
+        if (
+          !source ||
+          !result ||
+          result.checking ||
+          (!result.error &&
+            (!result.candidate ||
+              samePluginRelease(result.candidate, plugin))) ||
+          records.some(
+            (update) =>
+              update.id === id &&
+              current({ ...update, installedEnabled: plugin.enabled }),
+          )
+        )
+          continue;
+        records.push({
+          id,
+          source,
+          installedRevision: plugin.revision,
+          installedPublisher: plugin.publisher ?? null,
+          installedEnabled: plugin.enabled,
+          updateChoice: plugin.updateChecks ?? null,
+        });
+      }
+    }
+    const next = records.flatMap((update): PluginUpdate[] => {
+      const plugin = installed(update.id);
+      if (plugin && plugin.enabled !== update.installedEnabled)
+        update = {
+          ...update,
+          installedEnabled: plugin.enabled,
+          ...(update.token && {
+            token: crypto.randomUUID() as PluginUpdateToken,
+          }),
+        };
+      if (!current(update)) return [];
+      const result = pluginUpdateCheck(results, plugin, update.source);
+      if (!result || result.checking) return [update];
+      if (result.error) {
+        if (result.error === update.error) return [update];
+        const failed = { ...update, error: result.error };
+        delete failed.candidate;
+        delete failed.token;
+        return [failed];
+      }
+      if (
+        result.candidate &&
+        !samePluginRelease(result.release, {
+          revision: update.installedRevision,
+          publisher: update.installedPublisher,
+        }) &&
+        (update.error || !samePluginRelease(result.release, update.candidate))
+      ) {
+        const recovery =
+          update.error &&
+          activeReview &&
+          activeReview.update.id === update.id &&
+          current(activeReview.update) &&
+          activeReview.update.candidate?.revision ===
+            result.candidate.revision &&
+          (activeReview.update.candidate.publisher ?? null) ===
+            (result.candidate.publisher ?? null);
+        const discovered = {
+          ...update,
+          token:
+            (recovery ? activeReview?.token : undefined) ??
+            (crypto.randomUUID() as PluginUpdateToken),
+          candidate: result.candidate,
+        };
+        delete discovered.error;
+        return [discovered];
+      }
+      return !update.error &&
+        samePluginRelease(result.release, update.candidate)
+        ? [update]
+        : [];
+    });
     let queueChanged = false;
     const snapshot = plugins.snapshot();
     for (const queue of queues.values()) {
@@ -461,58 +615,168 @@ export function createPluginUpdates(
         queueChanged = true;
       }
     }
-    if (next.length !== updates.length) publish(next);
+    if (
+      next.length !== updates.length ||
+      next.some((item, index) => item !== updates[index])
+    )
+      publish(next);
     else if (queueChanged) {
       refreshPublicSnapshot();
       notify();
     } else if (publicSnapshot.status !== snapshotStatus()) publish();
   };
   const unsubscribe = plugins.subscribe(prune);
+  function updateChecks() {
+    const checks = sharedPluginUpdateChecks(plugins.imports);
+    if (observedChecks !== checks) {
+      unsubscribeChecks();
+      observedChecks = checks;
+      unsubscribeChecks = checks.subscribe(prune);
+    }
+    return checks;
+  }
+  function checkFolders(force: boolean) {
+    const { configuration } = plugins.snapshot();
+    if (closed || !plugins.imports || configuration.status !== "ready") return;
+    let started = false;
+    const checks = updateChecks();
+    const now = Date.now();
+    for (const id of checked.keys())
+      if (
+        !configuration.catalog.plugins.some(
+          (plugin) => plugin.manifest.id === id,
+        )
+      )
+        checked.delete(id);
+    for (const plugin of configuration.catalog.plugins) {
+      const id = plugin.manifest.id;
+      const source = pluginUpdateSource(plugins, id);
+      if (!source || !("root" in source)) {
+        if (!source) checked.delete(id);
+        continue;
+      }
+      const identity = JSON.stringify([
+        plugin.revision,
+        plugin.publisher ?? null,
+        plugin.updateSource,
+      ]);
+      const previous = checked.get(id);
+      if (
+        !force &&
+        previous?.identity === identity &&
+        now - previous.at < 3_600_000
+      )
+        continue;
+      checked.set(id, { identity, at: now });
+      const eligible = () => {
+        const live = installed(id);
+        return (
+          !closed &&
+          samePluginRelease(live, plugin) &&
+          JSON.stringify(live?.updateSource) ===
+            JSON.stringify(plugin.updateSource)
+        );
+      };
+      const read: Promise<void> = checks
+        .check(plugin, authorizeGit, eligible)
+        .finally(() => {
+          folderReads.delete(read);
+          clearTimeout(countedFolderReads.get(read));
+          countedFolderReads.delete(read);
+          // With no Git sources, the folder reads are the whole check.
+          if (!folderReads.size && !hasGitSources()) {
+            lastCheck = Date.now();
+            settleCheck();
+          } else publish();
+        });
+      folderReads.add(read);
+      countedFolderReads.set(
+        read,
+        setTimeout(() => {
+          countedFolderReads.delete(read);
+          publish();
+        }, FOLDER_READ_WAIT_MS),
+      );
+      started = true;
+    }
+    if (started) publish();
+  }
   async function run(force: boolean) {
     if (closed || !plugins.imports) return;
     const { configuration } = plugins.snapshot();
     if (configuration.status !== "ready") return;
+    // Folder-only catalogs complete offline: checkFolders reads them locally.
+    if (!force && !online() && hasGitSources()) return;
     const now = Date.now();
     const sources = getSources();
+    const remaining = delay(false);
     if (
       !force &&
       sources === lastSources &&
       lastCheck !== undefined &&
-      now - lastCheck < 3_600_000
+      remaining !== undefined &&
+      remaining > 0
     )
       return;
     lastSources = sources;
+    const checks = updateChecks();
+    // checkFolders reads folder installs; this batch fetches Git sources.
+    const batch = configuration.catalog.plugins.flatMap((plugin) => {
+      const source = gitSource(pluginUpdateSource(plugins, plugin.manifest.id));
+      return source ? [{ plugin, source }] : [];
+    });
     checking = true;
-    lastErrors = false;
     publish();
     try {
-      const repositories = new Map<string, Promise<ImportPreview | null>>();
+      const repositories = new Map<
+        string,
+        {
+          preview: Promise<ImportPreview | null>;
+          observers: Map<string, ReturnType<typeof checks.observe>>;
+        }
+      >();
       const discover = (source: GitUpdateSource) => {
-        const key = JSON.stringify([
-          source.repository,
-          source.reference,
-          source.path,
-          source.commit,
-        ]);
+        const key = updateSourceKey(source);
         let result = repositories.get(key);
         if (!result) {
-          result = (async () => {
+          const observers = new Map(
+            batch.flatMap(({ plugin, source: queuedSource }) => {
+              if (updateSourceKey(queuedSource) !== key) return [];
+              const id = plugin.manifest.id;
+              const live = installed(id);
+              const liveSource = gitSource(pluginUpdateSource(plugins, id));
+              if (
+                !live ||
+                !samePluginRelease(live, plugin) ||
+                !liveSource ||
+                updateSourceKey(liveSource) !== key
+              )
+                return [];
+              return [[id, checks.observe(live, liveSource)] as const];
+            }),
+          );
+          const preview = (async () => {
+            const eligible = () => {
+              const live = plugins.snapshot().configuration;
+              return (
+                !closed &&
+                live.status === "ready" &&
+                live.catalog.plugins.some((plugin) => {
+                  const current = gitSource(
+                    pluginUpdateSource(plugins, plugin.manifest.id),
+                  );
+                  return (
+                    current?.repository === source.repository &&
+                    current.reference === source.reference &&
+                    current.path === source.path &&
+                    current.commit === source.commit
+                  );
+                })
+              );
+            };
+            if (!eligible()) return null;
             const signed = await authorizeGit(source.repository);
-            const live = plugins.snapshot().configuration;
-            if (
-              closed ||
-              live.status !== "ready" ||
-              !live.catalog.plugins.some((plugin) => {
-                const current = pluginUpdateSource(plugins, plugin.manifest.id);
-                return (
-                  current?.repository === source.repository &&
-                  current.reference === source.reference &&
-                  current.path === source.path &&
-                  current.commit === source.commit
-                );
-              })
-            )
-              return null;
+            if (!eligible()) return null;
             return (
               plugins.imports?.checkGit(
                 signed?.repository ?? source.repository,
@@ -522,15 +786,27 @@ export function createPluginUpdates(
               ) ?? null
             );
           })();
+          result = { preview, observers };
           repositories.set(key, result);
         }
         return result;
       };
-      for (const plugin of configuration.catalog.plugins) {
+      for (const { plugin, source } of batch) {
         if (closed) return;
         const id = plugin.manifest.id;
-        const source = pluginUpdateSource(plugins, id);
-        if (!source) continue;
+        const identity = JSON.stringify([
+          plugin.revision,
+          plugin.publisher ?? null,
+          source,
+        ]);
+        const previousCheck = checked.get(id);
+        if (
+          !force &&
+          previousCheck?.identity === identity &&
+          now - previousCheck.at < 3_600_000
+        )
+          continue;
+        checked.set(id, { identity, at: now });
         const update: PluginUpdate = {
           id,
           source,
@@ -539,8 +815,10 @@ export function createPluginUpdates(
           installedEnabled: plugin.enabled,
           updateChoice: plugin.updateChecks ?? null,
         };
+        const acquisition = discover(source);
+        const observe = acquisition.observers.get(id);
         try {
-          const preview = await discover(source);
+          const preview = await acquisition.preview;
           if (!preview) throw new Error("No update source found. Try again.");
           if (
             source.commit &&
@@ -556,67 +834,72 @@ export function createPluginUpdates(
             throw new Error(
               "The saved repository has no plugin at its installed path.",
             );
-          if (!samePluginRelease(candidate, plugin)) {
+          if (!samePluginRelease(candidate, plugin))
             update.candidate = candidate;
-            const previous = updates.find(
-              (item) =>
-                item.id === id &&
-                item.installedRevision === update.installedRevision &&
-                item.installedPublisher === update.installedPublisher &&
-                item.installedEnabled === update.installedEnabled &&
-                item.updateChoice === update.updateChoice &&
-                updateSourceKey(item.source) === updateSourceKey(source) &&
-                item.candidate?.revision === candidate.revision &&
-                (item.candidate.publisher ?? null) ===
-                  (candidate.publisher ?? null),
-            );
-            update.token =
-              previous?.token ?? (crypto.randomUUID() as PluginUpdateToken);
-          }
         } catch (reason) {
           update.error =
             reason instanceof Error ? reason.message : String(reason);
-          lastErrors = true;
         }
-        if (current(update))
-          publish([
-            ...updates.filter((item) => item.id !== id),
-            ...(update.candidate || update.error ? [update] : []),
-          ]);
+        if (closed) return;
+        if (!current(update)) continue;
+        checked.set(id, { identity, at: Date.now() });
+        if (
+          !observe?.(
+            update.candidate ?? plugin,
+            update.error ?? null,
+            update.candidate,
+          )
+        ) {
+          prune();
+        }
       }
       if (closed) return;
       lastCheck = Date.now();
       if (getSources() !== sources) {
         lastCheck = undefined;
-        lastErrors = false;
         retry = true;
+        forceNext = true;
       }
     } finally {
       checking = false;
-      clearTimeout(freshnessTimer);
-      if (!closed) {
-        // Notify observers at expiry even when the hidden host does not run discovery.
-        if (lastCheck !== undefined)
-          freshnessTimer = setTimeout(
-            () => publish(),
-            Math.max(0, lastCheck + 3_600_000 - Date.now()),
-          );
-        publish();
-      }
+      settleCheck();
     }
+  }
+  function settleCheck() {
+    clearTimeout(freshnessTimer);
+    if (closed) return;
+    // Notify observers at expiry even when the hidden host does not run discovery.
+    const at = freshnessAt();
+    if (at !== undefined)
+      freshnessTimer = setTimeout(
+        () => publish(),
+        Math.max(0, at + 3_600_000 - Date.now()),
+      );
+    publish();
   }
 
   const resolveCandidate = (token: PluginUpdateToken) => {
     const update = updates.find((item) => item.token === token);
     return update?.candidate && current(update) ? update : undefined;
   };
-  const isCurrentToken = (token: PluginUpdateToken) =>
-    !closed &&
-    !!plugins.imports &&
-    !checking &&
-    lastCheck !== undefined &&
-    Date.now() - lastCheck < 3_600_000 &&
-    !!resolveCandidate(token);
+  const isCurrentToken = (token: PluginUpdateToken) => {
+    const update = resolveCandidate(token);
+    const checkedAt =
+      update &&
+      pluginUpdateCheck(
+        observedChecks?.snapshot() ?? {},
+        installed(update.id),
+        update.source,
+      )?.checkedAt;
+    return (
+      !closed &&
+      !!plugins.imports &&
+      !checking &&
+      checkedAt !== undefined &&
+      Date.now() - checkedAt < 3_600_000 &&
+      !!update
+    );
+  };
   const snapshotQueue = (queue: UpdateQueueRecord) => {
     if (queue.snapshot) return queue.snapshot;
     const statuses = queue.items.map((item) => item.status);
@@ -865,21 +1148,37 @@ export function createPluginUpdates(
     if (error) void check(true);
     return true;
   };
+  function delay(localOnly: boolean) {
+    if (
+      closed ||
+      !plugins.imports ||
+      plugins.snapshot().configuration.status !== "ready"
+    )
+      return;
+    const at = Math.min(
+      Date.now(),
+      ...[...checked]
+        .filter(
+          ([id]) =>
+            (!localOnly && online()) ||
+            !gitSource(pluginUpdateSource(plugins, id)),
+        )
+        .map(([, value]) => value.at),
+    );
+    return Math.max(0, at + 3_600_000 - Date.now());
+  }
   function check(force = false): Promise<number | undefined> {
-    retry ||= force;
+    checkFolders(force);
+    retry ||= !!pending && (force || getSources() !== lastSources);
+    forceNext ||= force;
     pending ??= (async () => {
       do {
-        const forced = retry;
+        const forced = forceNext;
         retry = false;
+        forceNext = false;
         await run(forced);
       } while (retry && !closed);
-      if (
-        closed ||
-        !plugins.imports ||
-        plugins.snapshot().configuration.status !== "ready"
-      )
-        return;
-      return Math.max(0, (lastCheck ?? Date.now()) + 3_600_000 - Date.now());
+      return delay(false);
     })().finally(() => {
       pending = undefined;
     });
@@ -915,7 +1214,10 @@ export function createPluginUpdates(
     },
     refresh() {
       if (refreshing) return refreshing;
-      const next = check(true).then(readSnapshot);
+      // A background check never waits on a stalled folder; an explicit
+      // refresh answers with the folder reads in flight, up to a bound.
+      const run = check(true);
+      const next = Promise.all([run, allFolderReads()]).then(readSnapshot);
       const coalesced = next.finally(() => {
         if (refreshing === coalesced) refreshing = undefined;
       });
@@ -1007,10 +1309,18 @@ export function createPluginUpdates(
       publish([...updates]);
     },
     check,
+    /** Settles when every folder read in flight has published, or after a bound. */
+    folderReads: allFolderReads,
+    /** Whether a folder read that started recently is still in flight. */
+    folderReading: () => countedFolderReads.size > 0,
+    nextCheck: () => delay(!!pending),
     dispose() {
       closed = true;
       clearTimeout(freshnessTimer);
+      for (const timer of countedFolderReads.values()) clearTimeout(timer);
+      countedFolderReads.clear();
       unsubscribe();
+      unsubscribeChecks();
       for (const queue of queues.values()) {
         for (const item of queue.items) {
           if (item.status === "queued") item.status = "cancelled";

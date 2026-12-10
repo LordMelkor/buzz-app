@@ -1,5 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import type { PluginManager } from "./manager";
+import { resolveOwner } from "./owner";
+import { isIssuedOwner } from "./provenance";
 import { providePluginReviewHold } from "./review-access";
 import {
   createPluginUpdateCapabilityBridge,
@@ -40,6 +42,11 @@ type PluginInstallationSourceKind =
   | "bundled"
   | "absent"
   | "unavailable";
+/** Digest recorded for one catalogued revision; not a fresh hash of the current file. */
+export type PluginInstallationArtifactHash =
+  | Readonly<{ status: "available"; sha256: string }>
+  | Readonly<{ status: "absent" }>
+  | Readonly<{ status: "unavailable" }>;
 export type PluginReleaseCandidate = Readonly<{
   source: PluginInstallSource;
   release: Readonly<{ revision: string; publisher?: string | null }>;
@@ -60,6 +67,11 @@ export type PluginInstaller = Readonly<{
    */
   getInstallationStatus(id: string): PluginInstallationStatus;
   /**
+   * Returns the SHA-256 recorded for one installed plugin's catalogued revision.
+   * It does not rehash the current package file.
+   */
+  getInstallationArtifactHash?(id: string): PluginInstallationArtifactHash;
+  /**
    * Returns only the saved source kind. Returns unavailable before catalog
    * readiness, for duplicate IDs, or for unknown source metadata; absent means
    * the ready catalog does not contain the manifest ID.
@@ -79,8 +91,10 @@ export type PluginInstaller = Readonly<{
     id: string,
     listener: (status: PluginInstallationStatus) => void,
   ): () => void;
-  /** Optional on older hosts; the current host always exposes an unavailable-capable bridge. */
-  updates?: PluginUpdateCapability;
+  /** Optional on older hosts. The current host gives every installed plugin
+   * an unavailable-capable bridge, and none to a scope whose owner the
+   * runtime didn't issue. */
+  updates?: PluginUpdateCapability | undefined;
 }>;
 
 declare module "@deepseek-ai/cordis" {
@@ -415,7 +429,8 @@ function displayName(name: string, fallback: string) {
 type InstallHost = Readonly<{
   plugins: Pick<PluginManager, "snapshot" | "subscribe" | "imports">;
   requests: PluginInstallRequests;
-  openPlugins(): Promise<{ status: string }>;
+  /** `leave` returns from the Settings visit this opened, if still shown. */
+  openPlugins(): Promise<{ status: string; leave?: () => void }>;
 }>;
 
 const invalidSource =
@@ -603,6 +618,23 @@ export function createPluginInstallCore({
       plugin: matches.length === 1 ? matches[0] : undefined,
     };
   };
+  const getInstallationArtifactHash = (
+    id: string,
+  ): PluginInstallationArtifactHash => {
+    const installed = getInstallationIdentity(id);
+    if (installed.status === "absent") return { status: "absent" };
+    if (
+      installed.status !== "installed" ||
+      !installed.plugin ||
+      installed.plugin.source !== "external" ||
+      // Catalog errors stay unavailable; the stored digest is not a current-file integrity check.
+      installed.plugin.error !== null ||
+      typeof installed.plugin.revision !== "string" ||
+      !sha256.test(installed.plugin.revision)
+    )
+      return { status: "unavailable" };
+    return { status: "available", sha256: installed.plugin.revision };
+  };
   const compareInstallationRelease = (
     id: string,
     candidate: PluginReleaseCandidate,
@@ -652,6 +684,7 @@ export function createPluginInstallCore({
     updatesFor: requests.updatesFor,
     registerUpdates: requests.registerUpdates,
     getInstallationStatus,
+    getInstallationArtifactHash,
     getInstallationSource,
     compareInstallationRelease,
     subscribeInstallationStatus(
@@ -683,8 +716,8 @@ export function createPluginInstallCore({
     ): Promise<PluginInstallOutcome> {
       const checked = parsePluginInstallSource(source);
       if (!checked) throw new Error(invalidSource);
-      const { configuration } = plugins.snapshot();
-      if (!plugins.imports || configuration.status !== "ready")
+      const snapshot = plugins.snapshot();
+      if (!plugins.imports || snapshot.configuration.status !== "ready")
         return "unavailable";
       let admitted: number | undefined;
       let stopWatching: () => void;
@@ -696,9 +729,7 @@ export function createPluginInstallCore({
         return "unavailable";
       }
       try {
-        const own = configuration.catalog.plugins.find(
-          (plugin) => plugin.manifest.id === caller.id,
-        );
+        const own = resolveOwner(snapshot, caller.id);
         const origin = {
           id: caller.id,
           name: displayName(own?.manifest.name ?? "", caller.id),
@@ -707,17 +738,23 @@ export function createPluginInstallCore({
         const request = requests.snapshot();
         if (!request || request.source !== checked) return await outcome;
         admitted = request.id;
-        void openPlugins().then(
-          ({ status }) => {
-            if (status !== "opened")
-              requests.settle(
-                request.id,
-                status === "failed" ? "unavailable" : "cancelled",
-              );
+        const opened = openPlugins().then(
+          ({ status, leave }) => {
+            if (status === "opened") return leave;
+            requests.settle(
+              request.id,
+              status === "failed" ? "unavailable" : "cancelled",
+            );
           },
-          () => requests.settle(request.id, "unavailable"),
+          () => {
+            requests.settle(request.id, "unavailable");
+          },
         );
-        return await outcome;
+        const result = await outcome;
+        // A cancel stays: "Open plugin" on a refused review ends it as cancelled.
+        if (result === "installed" || result === "updated")
+          void opened.then((leave) => leave?.());
+        return result;
       } finally {
         stopWatching();
       }
@@ -735,13 +772,16 @@ export function createPluginInstallerService(
   class PluginInstallerService extends Service implements PluginInstaller {
     readonly sources = Object.freeze(["git", "url"] as const);
 
+    // Update queues and their history are keyed by the requesting plugin.
+    // Any scope can put an owner with another plugin's id in `pluginOwner`,
+    // so only an owner the runtime issued gets a capability.
     get updates() {
       const caller = this.ctx;
+      const owner = caller.pluginOwner;
+      if (!owner || !isIssuedOwner(owner)) return undefined;
       let capability = callerUpdates.get(caller);
       if (capability) return capability;
-      const updates = caller.pluginOwner
-        ? host.core.updatesFor(caller.pluginOwner.id)
-        : host.core.updates;
+      const updates = host.core.updatesFor(owner.id);
       capability = {
         get ownerId() {
           return updates.ownerId;
@@ -775,8 +815,10 @@ export function createPluginInstallerService(
 
     // Keep these as methods so Cordis supplies the caller's context for origin and lifetime.
     requestInstall(source: PluginInstallSource): Promise<PluginInstallOutcome> {
+      // The request names its requester ("Opened from"), so the owner must
+      // be one the runtime issued, not an id any scope can claim.
       const owner = this.ctx.pluginOwner;
-      if (!owner)
+      if (!owner || !isIssuedOwner(owner))
         return Promise.reject(
           new Error("Plugin installs must be requested by an installed plugin"),
         );
@@ -792,6 +834,10 @@ export function createPluginInstallerService(
 
     getInstallationStatus(id: string): PluginInstallationStatus {
       return host.core.getInstallationStatus(id);
+    }
+
+    getInstallationArtifactHash(id: string): PluginInstallationArtifactHash {
+      return host.core.getInstallationArtifactHash(id);
     }
 
     getInstallationSource(id: string): PluginInstallationSourceKind {

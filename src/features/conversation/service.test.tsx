@@ -1,7 +1,10 @@
+import { SubtaskIcon } from "../../shared/design-system/icons";
 import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "./service";
+import { SettingsCardsService } from "../settings/service";
+import { PanelsService } from "../panels/service";
 import { ChannelMembersDialog } from "../../bundled/channels/ChannelMembersDialog";
 import { ChannelGeneralAccess } from "../../bundled/channels/ChannelGeneralAccess";
 import { DocumentEditor } from "../messages/DocumentEditor";
@@ -49,9 +52,11 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
     inject: ["conversation"],
     apply(ctx) {
       const conversation = ctx.conversation;
+      expect(conversation.messageOpenActions).toBe(true);
       expect(conversation.ui.MembersDialog).toBe(ChannelMembersDialog);
       expect(conversation.ui.GeneralAccess).toBe(ChannelGeneralAccess);
       expect(conversation.ui.DocumentEditor).toBe(DocumentEditor);
+      expect(conversation.ui.SubtaskIcon).toBe(SubtaskIcon);
       expect(conversation.ui.Composer).toBe(conversation.ui.Composer);
       expect(conversation.ui.Message).toBe(conversation.ui.Message);
       expect(conversation.ui.Thread).toBe(conversation.ui.Thread);
@@ -102,6 +107,36 @@ it("provides ui.Tabs only while a plugin supplies the tab workspace", async () =
   expect(h.service.ui.Tabs).toBe(h.service.ui.Tabs);
   h.runtime.reconcile([]);
   await vi.waitFor(() => expect(h.service.ui.Tabs).toBeUndefined());
+});
+it("reports the slots the active ui.Workspace provider declares", async () => {
+  const Workspace = () => null;
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerWorkspace(Workspace, {
+        slots: { headerActions: true },
+      });
+    },
+  });
+  expect(h.service.workspaceSlots).toBeUndefined();
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.workspaceSlots).toEqual({ headerActions: true }),
+  );
+  h.runtime.reconcile([]);
+  await vi.waitFor(() => expect(h.service.workspaceSlots).toBeUndefined());
+});
+it("reports no slots for a ui.Workspace provider that declares none", async () => {
+  const Workspace = () => null;
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      ctx.conversation.registerWorkspace(Workspace);
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() => expect(h.service.ui.Workspace).toBeDefined());
+  expect(h.service.workspaceSlots).toBeUndefined();
 });
 it("bundled Emoji really registers a picker and a renderer, including reaction metadata", async () => {
   const h = harness(emoji);
@@ -222,6 +257,46 @@ it("bundled Links registers, withdraws, and restores a fresh renderer", async ()
   expect(h.service.links.snapshot()[0]?.revision).toBe("two");
 });
 
+it("accepts a boolean ownsSurface on a message renderer and rejects anything else", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = { title: "Card", matches: () => true, component: Component };
+      for (const ownsSurface of ["true", 1, null, {}])
+        expect(() =>
+          ctx.conversation.registerMessage({
+            ...base,
+            id: "bad",
+            ownsSurface,
+          } as never),
+        ).toThrow("ownsSurface");
+      ctx.conversation.registerMessage({ ...base, id: "plain" });
+      ctx.conversation.registerMessage({
+        ...base,
+        id: "boxed",
+        ownsSurface: false,
+      });
+      ctx.conversation.registerMessage({
+        ...base,
+        id: "owned",
+        ownsSurface: true,
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(
+      h.service.messages
+        .snapshot()
+        .map((entry) => [entry.id, entry.ownsSurface]),
+    ).toEqual([
+      ["plain", undefined],
+      ["boxed", false],
+      ["owned", true],
+    ]),
+  );
+});
+
 it("rejects a link renderer order that is neither a number nor a function", async () => {
   const h = harness({
     inject: ["conversation"],
@@ -269,16 +344,45 @@ it("registers link previews and withdraws them with their plugin", async () => {
           component: Component,
         } as never),
       ).toThrow("matcher");
+      const status = () => "ready" as const;
+      const subscribe = () => () => {};
+      for (const partial of [
+        { status },
+        { subscribe },
+        { status, subscribe },
+        { status, subscribe, settings: "" },
+        { status, subscribe, settings: "tracker/setup" },
+        { status, subscribe, settings: "Setup" },
+        { status, subscribe, settings: "x".repeat(129) },
+        { settings: 7 },
+        { settings: "-setup" },
+      ])
+        expect(() =>
+          ctx.conversation.registerLinkPreview({
+            ...base,
+            id: "partial",
+            ...partial,
+            component: Component,
+          } as never),
+        ).toThrow(/status|settings/);
       ctx.conversation.registerLinkPreview({
         ...base,
         order: 100,
+        component: Component,
+      });
+      ctx.conversation.registerLinkPreview({
+        ...base,
+        id: "needs-setup",
+        status: () => "needs-setup",
+        subscribe,
+        settings: "setup",
         component: Component,
       });
     },
   });
   h.runtime.reconcile([h.plugin]);
   await vi.waitFor(() =>
-    expect(h.service.linkPreviews.snapshot()).toHaveLength(1),
+    expect(h.service.linkPreviews.snapshot()).toHaveLength(2),
   );
   h.runtime.reconcile([]);
   await vi.waitFor(() =>
@@ -338,6 +442,67 @@ it("registers a send gate with only an id and hold, and withdraws it with its pl
   h.runtime.reconcile([]);
   await vi.waitFor(() =>
     expect(h.service.sendGates.snapshot()).toHaveLength(0),
+  );
+});
+
+it("registers a details policy and withdraws it with its plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(() =>
+        ctx.conversation.registerDetailsPolicy({
+          id: "solo",
+          title: "Solo",
+        } as never),
+      ).toThrow("id, title and opensByDefault");
+      expect(() =>
+        ctx.conversation.registerDetailsPolicy({
+          id: "Bad id",
+          title: "Solo",
+          opensByDefault: () => true,
+        }),
+      ).toThrow("id, title and opensByDefault");
+      ctx.conversation.registerDetailsPolicy({
+        id: "solo",
+        title: "Solo",
+        opensByDefault: () => true,
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.detailsPolicies.snapshot()).toHaveLength(1),
+  );
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.detailsPolicies.snapshot()).toHaveLength(0),
+  );
+});
+
+it("registers a composer default and withdraws it with its plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(() =>
+        ctx.conversation.registerComposerDefault({
+          id: "lead",
+          recipient: () => undefined,
+        } as never),
+      ).toThrow("id, recipient and subscribe");
+      ctx.conversation.registerComposerDefault({
+        id: "lead",
+        recipient: () => "a".repeat(64),
+        subscribe: () => () => {},
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.composerDefaults.snapshot()).toHaveLength(1),
+  );
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.composerDefaults.snapshot()).toHaveLength(0),
   );
 });
 
@@ -519,52 +684,64 @@ it.each([
   },
 );
 
-it("owns accessories through disable, replacement and failed activation", async () => {
-  const h = harness({
-    inject: ["conversation"],
-    apply(ctx) {
-      ctx.conversation.registerAccessory({
-        id: "status",
-        title: "Status",
-        placement: "message",
-        component: Component,
-      });
-    },
-  });
-  h.runtime.reconcile([h.plugin]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(1),
-  );
-  const first = h.service.accessories.snapshot()[0];
-  h.runtime.reconcile([]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(0),
-  );
-  h.runtime.reconcile([h.plugin]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(1),
-  );
-  expect(h.service.accessories.snapshot()[0]).not.toBe(first);
-  const broken = harness({
-    inject: ["conversation"],
-    apply(ctx) {
-      ctx.conversation.registerAccessory({
-        id: "status",
-        title: "Status",
-        placement: "message",
-        component: Component,
-      });
-      throw new Error("failed after registration");
-    },
-  });
-  broken.runtime.reconcile([broken.plugin]);
-  await vi.waitFor(() =>
-    expect(broken.runtime.snapshot()[broken.plugin.manifest.id]?.status).toBe(
-      "failed",
-    ),
-  );
-  expect(broken.service.accessories.snapshot()).toHaveLength(0);
-});
+it.each(["accessories", "gutterMarks"] as const)(
+  "owns %s through disable, replacement and failed activation",
+  async (registry) => {
+    const register = (ctx: Context) => {
+      if (registry === "gutterMarks") {
+        const Badge = ctx.conversation.ui.SubtaskIcon;
+        if (!Badge) throw new Error("The host must provide its subtask icon");
+        ctx.conversation.registerGutterMark?.({
+          id: "task",
+          title: "Task",
+          matches: () => true,
+          badge: Badge,
+          open: () => false,
+        });
+      } else
+        ctx.conversation.registerAccessory({
+          id: "status",
+          title: "Status",
+          placement: "message",
+          component: Component,
+        });
+    };
+    const h = harness({
+      inject: ["conversation"],
+      apply(ctx) {
+        register(ctx);
+      },
+    });
+    h.runtime.reconcile([h.plugin]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(1),
+    );
+    const first = h.service[registry].snapshot()[0];
+    h.runtime.reconcile([]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(0),
+    );
+    h.runtime.reconcile([h.plugin]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(1),
+    );
+    expect(h.service[registry].snapshot()[0]).not.toBe(first);
+    const broken = harness({
+      inject: ["conversation"],
+      apply(ctx) {
+        register(ctx);
+        throw new Error("failed after registration");
+      },
+    });
+    broken.runtime.reconcile([broken.plugin]);
+    await vi.waitFor(() =>
+      expect(broken.runtime.snapshot()[broken.plugin.manifest.id]?.status).toBe(
+        "failed",
+      ),
+    );
+    expect(broken.service[registry].snapshot()).toHaveLength(0);
+  },
+);
 
 it("retires plugin chat menu contributions when their plugin is disabled", async () => {
   const h = harness({
@@ -581,4 +758,94 @@ it("retires plugin chat menu contributions when their plugin is disabled", async
   await vi.waitFor(() =>
     expect(h.service.chatMenus.snapshot()).toHaveLength(0),
   );
+});
+
+it("lets link previews observe matched panels without exposing panel registration or opening", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  new PanelsService(root);
+  const service = new ConversationService(root);
+  cleanups.push(() => root.fiber.dispose());
+  expect(service.linkPanels).not.toHaveProperty("register");
+  expect(service.linkPanels).not.toHaveProperty("handleOpenRequests");
+  const url = "https://docs.example/guide";
+  const listener = vi.fn();
+  const stop = service.linkPanels?.subscribe(listener);
+  const fiber = root
+    .extend({ pluginOwner: { id: "docs", revision: "one" } })
+    .plugin((ctx) => {
+      ctx.panels.register({
+        id: "guide",
+        title: "Guide",
+        matches: (target) => target === url,
+        component: () => null,
+      });
+    });
+  await fiber.await();
+  expect(listener).toHaveBeenCalled();
+  expect(service.linkPanels?.resolve(url)?.key).toBe("docs/guide");
+  stop?.();
+});
+
+it("reports which plugin Settings cards a link preview setup card can open", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  new SettingsCardsService(root);
+  const service = new ConversationService(root);
+  const listener = vi.fn();
+  const stop = service.settings.subscribe(listener);
+  expect(service.settings.has("tracker/setup")).toBe(false);
+  let visible: boolean | "pending" = false;
+  const visibilityListeners = new Set<() => void>();
+  const setVisible = (next: typeof visible) => {
+    visible = next;
+    for (const each of [...visibilityListeners]) each();
+  };
+  const fiber = root
+    .extend({ pluginOwner: { id: "tracker", revision: "one" } })
+    .plugin((ctx) => {
+      ctx.settingsCards.register({
+        id: "setup",
+        title: "Tracker",
+        component: () => null,
+      });
+      ctx.settingsCards.register({
+        id: "gated",
+        title: "Tracker admin",
+        visibility: {
+          snapshot: () => visible,
+          subscribe: (each) => {
+            visibilityListeners.add(each);
+            return () => visibilityListeners.delete(each);
+          },
+          ensure: () => () => {},
+        },
+        component: () => null,
+      });
+    });
+  await fiber.await();
+  expect(service.settings.has("tracker/setup")).toBe(true);
+  expect(service.settings.has("other/setup")).toBe(false);
+  expect(listener).toHaveBeenCalled();
+  expect(service.settings.has("tracker/gated")).toBe(false);
+  listener.mockClear();
+  setVisible(true);
+  expect(listener).toHaveBeenCalled();
+  expect(service.settings.has("tracker/gated")).toBe(true);
+  setVisible("pending");
+  expect(service.settings.has("tracker/gated")).toBe(false);
+  setVisible(false);
+  expect(service.settings.has("tracker/gated")).toBe(false);
+  setVisible(true);
+  await fiber.dispose();
+  expect(service.settings.has("tracker/setup")).toBe(false);
+  expect(service.settings.has("tracker/gated")).toBe(false);
+  stop();
+  await root.fiber.dispose();
 });

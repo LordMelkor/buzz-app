@@ -1,8 +1,11 @@
 import type { Communities } from "../communities/service";
 import { communityDestination } from "../communities/destination";
 import type { RelayData } from "../relay/service";
+import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
+import { viewerMember } from "../relay/membership";
 import { rowUnread } from "../relay/unread";
+import type { ReadTarget } from "../relay/read-state-model";
 import type { OpenTarget } from "../navigation/targets";
 
 /** Notification gates: only conversations they allow count as unread. */
@@ -21,19 +24,25 @@ export type CommunityUnread = Readonly<{ unread: boolean; attention: number }>;
  * `undefined` while the session's live connection is not up (HTTP reads can
  * still succeed without it), while its unread is stale (its connection dropped
  * and no fresh evidence has arrived since, which the reconnect's read or a newly
- * arrived event provides) or no counted channel has observed evidence; channels without it are left out of the count. */
+ * arrived event provides) or no counted channel has observed evidence; channels without it are left out of the count.
+ * Its second argument says whether a repair has sampled every counted channel
+ * with evidence, so nothing older is still on its way. */
 export function observeCommunityUnread(
   session: RelaySession,
   viewer: string,
   communityOrigin: string,
-  publish: (state: CommunityUnread | undefined) => void,
+  publish: (state: CommunityUnread | undefined, sampled?: boolean) => void,
   gates?: UnreadGates,
   known = false,
 ) {
   let closed = false;
-  const channels = new Map<string, () => void>();
+  type Watch = { id: string; stop: () => void; target: ReadTarget };
+  const channels = new Map<string, Watch>();
+  let watches: Watch[] = [];
   const dms = new Set<string>();
   const scope = { viewer, communityOrigin };
+  let mutedList: readonly string[] | undefined;
+  let muted: ReadonlySet<string> = new Set();
   const changed = () => {
     if (closed) return;
     const preferences = session.sidebarPreferences.snapshot();
@@ -41,16 +50,22 @@ export function observeCommunityUnread(
       return publish(undefined);
     if (known && session.live.snapshot().status !== "connected")
       return publish(undefined);
-    const muted = new Set(preferences.data?.muted ?? []);
+    if (preferences.data?.muted !== mutedList) {
+      mutedList = preferences.data?.muted;
+      muted = new Set(mutedList ?? []);
+    }
     let unread = false;
     let attention = 0;
     let observed = 0;
-    for (const channelId of channels.keys()) {
-      const snapshot = session.unread.snapshot({ kind: "channel", channelId });
+    let sampled = true;
+    for (let i = 0; i < watches.length; i++) {
+      const { id: channelId, target } = watches[i] as Watch;
+      const snapshot = session.unread.snapshot(target);
       if (known) {
         if (snapshot.freshness === "stale") return publish(undefined);
         if (snapshot.coverage !== "observed") continue;
         observed++;
+        if (!snapshot.sampled) sampled = false;
       }
       // Count what the channel's sidebar row shows.
       if (rowUnread(snapshot, dms.has(channelId), muted.has(channelId)))
@@ -58,43 +73,61 @@ export function observeCommunityUnread(
       attention += (snapshot.row ?? snapshot).attentionCount ?? 0;
     }
     if (known && !observed) return publish(undefined);
-    publish({ unread, attention });
+    publish({ unread, attention }, known && sampled);
+  };
+  // A roster publishes on every message, but only the changed row is a new
+  // object, so the rest keep their row checks. Plugin gates are live
+  // callbacks, so they are asked on every pass.
+  const rowEligibility = new WeakMap<ChannelSummary, boolean>();
+  const eligible = (channel: ChannelSummary) => {
+    let row = rowEligibility.get(channel);
+    if (row === undefined) {
+      row =
+        !channel.huddle &&
+        !channel.metadataPending &&
+        !channel.archived &&
+        (channel.channelType === "dm" || !channel.hidden) &&
+        viewerMember(channel, viewer);
+      rowEligibility.set(channel, row);
+    }
+    return (
+      row &&
+      (!gates ||
+        gates.allows({
+          version: 1,
+          kind: "conversation",
+          scope,
+          channelId: channel.id,
+        }))
+    );
   };
   const roster = () => {
     if (closed) return;
-    const ids = new Set(
-      session.channels
-        .list()
-        .channels.filter(
-          (channel) =>
-            !channel.huddle &&
-            !channel.metadataPending &&
-            channel.members?.includes(viewer) &&
-            (!gates ||
-              gates.allows({
-                version: 1,
-                kind: "conversation",
-                scope,
-                channelId: channel.id,
-              })),
-        )
-        .map((channel) => {
-          if (channel.channelType === "dm") dms.add(channel.id);
-          else dms.delete(channel.id);
-          return channel.id;
-        }),
-    );
-    for (const [id, stop] of channels) {
+    const ids = new Set<string>();
+    for (const channel of session.channels.list().channels) {
+      if (!eligible(channel)) continue;
+      if (channel.channelType === "dm") dms.add(channel.id);
+      else dms.delete(channel.id);
+      ids.add(channel.id);
+    }
+    let membership = false;
+    for (const [id, { stop }] of channels) {
       if (ids.has(id)) continue;
       stop();
       channels.delete(id);
+      membership = true;
     }
     for (const channelId of ids)
-      if (!channels.has(channelId))
-        channels.set(
-          channelId,
-          session.unread.subscribe({ kind: "channel", channelId }, changed),
-        );
+      if (!channels.has(channelId)) {
+        const target: ReadTarget = { kind: "channel", channelId };
+        channels.set(channelId, {
+          id: channelId,
+          stop: session.unread.subscribe(target, changed),
+          target,
+        });
+        membership = true;
+      }
+    if (membership) watches = [...channels.values()];
     changed();
   };
   const stopPreferences = session.sidebarPreferences.subscribe(changed);
@@ -109,8 +142,9 @@ export function observeCommunityUnread(
     stopRoster();
     stopGates();
     stopLive();
-    for (const stop of channels.values()) stop();
+    for (const { stop } of channels.values()) stop();
     channels.clear();
+    watches = [];
   };
 }
 
@@ -128,7 +162,7 @@ function repairOnRoster(
       status === "ready" ||
       status === "error" ||
       channels.some(
-        (channel) => !channel.cached && channel.members?.includes(viewer),
+        (channel) => !channel.cached && viewerMember(channel, viewer),
       )
     );
   };
@@ -178,6 +212,8 @@ export function createCommunityUnreads(
   const visited = new Set<string>();
   const listeners = new Set<() => void>();
   let states: ReadonlyMap<string, CommunityUnread> = new Map();
+  // Communities whose known unread a repair has fully sampled.
+  const sampled = new Set<string>();
   let closed = false;
   // Badges wait for the selected community's first repair: they share its
   // host's connections, so loading them alongside would delay its own unread.
@@ -196,16 +232,24 @@ export function createCommunityUnreads(
     foreground = true;
     update();
   };
-  const set = (id: string, state: CommunityUnread | undefined) => {
+  const set = (
+    id: string,
+    state: CommunityUnread | undefined,
+    complete = false,
+  ) => {
     const previous = states.get(id);
+    const completed = !!state && complete;
     if (
-      previous === state ||
-      (previous &&
-        state &&
-        previous.unread === state.unread &&
-        previous.attention === state.attention)
+      sampled.has(id) === completed &&
+      (previous === state ||
+        (previous &&
+          state &&
+          previous.unread === state.unread &&
+          previous.attention === state.attention))
     )
       return;
+    if (completed) sampled.add(id);
+    else sampled.delete(id);
     const next = new Map(states);
     if (state) next.set(id, state);
     else next.delete(id);
@@ -238,7 +282,7 @@ export function createCommunityUnreads(
         session,
         viewer,
         communityDestination(id).url,
-        (state) => set(id, state),
+        (state, complete) => set(id, state, complete),
         gates,
         true,
       );
@@ -321,6 +365,11 @@ export function createCommunityUnreads(
   update();
   return {
     snapshot: () => states,
+    /** The session behind a community's known, fully sampled unread, for
+     * acting on it without selecting it; absent whenever `snapshot` has no
+     * entry for it or a repair may still deliver older unread. */
+    session: (id: string) =>
+      states.has(id) && sampled.has(id) ? entries.get(id)?.session : undefined,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {

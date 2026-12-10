@@ -5,7 +5,13 @@ import { useAgentChoices } from "../agents/use-choices";
 import { agentUnavailable, canMessageAgent } from "../agents/choices";
 import type { RelaySession } from "../relay/session";
 import { MatchedLabel } from "../search/MatchedLabel";
-import { exactName, matchPerson } from "../search/person-match";
+import {
+  exactName,
+  matchPerson,
+  matchTier,
+  normalizeName,
+  peopleSearch,
+} from "../search/person-match";
 import {
   pickerText,
   readSearchUsage,
@@ -149,6 +155,10 @@ export function RecipientPicker({
       agents.selectable.filter(canMessageAgent).map((agent) => agent.pubkey),
     );
     const relationships = peopleRelationships(channels, controlled);
+    // Folded once per search: filtering and ranking read only the tier, so they
+    // skip the highlight positions that `matchPerson` builds for every name.
+    const queryChars = [...normalizeName(query)];
+    const needleChars = [...normalizeName(needle)];
     const inDirectory = new Map(
       people.map((person) => [person.pubkey, person]),
     );
@@ -184,7 +194,8 @@ export function RecipientPicker({
         if (
           identity &&
           [identity.displayName, identity.username, identity.fullName].some(
-            (name) => !!name && matchPerson(name, query) !== undefined,
+            (name) =>
+              !!name && matchTier(name, queryChars, peopleSearch) !== undefined,
           )
         ) {
           pageNames.set(pubkey, identity);
@@ -211,7 +222,7 @@ export function RecipientPicker({
             !agent.name ||
             inDirectory.has(agent.pubkey) ||
             (agent.pubkey !== typedKey &&
-              matchPerson(agent.name, query) === undefined)
+              matchTier(agent.name, queryChars, peopleSearch) === undefined)
           )
             return [];
           // Show the profile already seen for this key, as browsing did.
@@ -254,7 +265,7 @@ export function RecipientPicker({
         key,
         rank: Math.min(
           ...namesOf(person).map(
-            (name) => matchPerson(name, needle)?.tier ?? 3,
+            (name) => matchTier(name, needleChars, peopleSearch) ?? 5,
           ),
         ),
         band: relationships.rank(person.pubkey),
@@ -267,8 +278,10 @@ export function RecipientPicker({
     ordered.current.pubkeys.push(
       ...eligible
         .filter((person) => !knownOrder.has(person.pubkey))
-        .sort((left, right) => order(left) - order(right))
-        .map((person) => person.pubkey),
+        // Rank each person once, not on every comparison; the sort is stable.
+        .map((person) => ({ person, rank: order(person) }))
+        .sort((left, right) => left.rank - right.rank)
+        .map(({ person }) => person.pubkey),
     );
     const byPubkey = new Map(eligible.map((person) => [person.pubkey, person]));
     // Rows as found, before naming: a choice keeps these facts, so its label
@@ -917,7 +930,9 @@ const RecipientOption = memo(function RecipientOption({
             <MatchedLabel
               label={person.name}
               positions={
-                query ? matchPerson(person.name, query)?.positions : undefined
+                query
+                  ? matchPerson(person.name, query, peopleSearch)?.positions
+                  : undefined
               }
             />
           </span>

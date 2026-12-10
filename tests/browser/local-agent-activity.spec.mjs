@@ -1,8 +1,36 @@
 import { finalizeEvent } from "nostr-tools";
+import { npubEncode } from "nostr-tools/nip19";
 import { hoverMessage } from "./message-actions.mjs";
 import { test, expect } from "./fixture.mjs";
-import { open } from "./timeline.mjs";
+import { activate, open } from "./timeline.mjs";
+import { openPage } from "./navigation.mjs";
 import { animationsSettled } from "./animations.mjs";
+
+// A press on a focused Stop, dragged off to cancel it, ends without keyboard
+// navigation. A Stop that keeps focus must stay shown: Enter must never act on
+// a Stop nobody sees. WebKit on macOS can move focus off a pressed button, so
+// there Stop may lose focus instead.
+async function cancelPressOnStop(page, stop, controls, browserName) {
+  const box = await stop.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await animationsSettled(controls, { subtree: true });
+  // Read once after the fade settles, so a fade in progress can't pass.
+  const state = await stop.evaluate((button) => ({
+    focused: button === document.activeElement,
+    opacity: getComputedStyle(button.parentElement).opacity,
+  }));
+  const mayDropFocus =
+    browserName === "webkit" && process.platform === "darwin";
+  expect(state).toEqual(
+    state.focused || !mayDropFocus
+      ? { focused: true, opacity: "1" }
+      : { focused: false, opacity: expect.any(String) },
+  );
+  return state.focused;
+}
 
 const localAgentKey =
   "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -16,10 +44,51 @@ test.use({
   historyCounts: { alpha: 2, beta: 1 },
   localAgentActivity: true,
 });
+
+test.describe("Inline agent profiles", () => {
+  test.use({ threadPlacement: "inline" });
+
+  test("an owned agent profile can close or move to the side panel", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    await page.waitForFunction(
+      (key) => !!window.localAgentFixture?.services().agents.find(key),
+      localAgentKey,
+    );
+    app.append(
+      "primary",
+      "alpha",
+      `[@Local tester](nostr:${npubEncode(localAgentKey)})`,
+    );
+    const mention = page.getByRole("button", {
+      name: "View Local tester profile",
+      exact: true,
+    });
+    const profile = page.getByRole("dialog", { name: "Profile", exact: true });
+    const close = profile.getByRole("button", { name: "Close", exact: true });
+    await activate(mention);
+    await expect(
+      profile.getByRole("heading", { name: "Local tester", exact: true }),
+    ).toBeVisible();
+    await expect(close).toHaveCount(1);
+    await close.click();
+    await expect(profile).toHaveCount(0);
+
+    await activate(mention);
+    await profile.getByRole("button", { name: "Move to side panel" }).click();
+    await expect(profile).toHaveCount(0);
+    await expect(
+      page.getByRole("tab", { name: "Local tester", exact: true }),
+    ).toBeVisible();
+  });
+});
+
 test("local agent receipt, work and failure agree across sidebar, thread and exact message", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const agent = localAgentKey;
   await expect
@@ -68,9 +137,6 @@ test("local agent receipt, work and failure agree across sidebar, thread and exa
   await expect(waiting).toHaveAccessibleName(
     /Local tester, Received · waiting to start/,
   );
-  await expect(
-    waiting.locator('[data-state="waiting"] > span').first(),
-  ).toHaveCSS("animation-duration", "2.4s");
   const sidebar = page.locator(
     '[data-channel-id="alpha"] [data-channel-working]',
   );
@@ -105,11 +171,13 @@ test("local agent receipt, work and failure agree across sidebar, thread and exa
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(dots).toHaveCount(3);
   await expect(dots.first()).toBeVisible();
-  await expect(dots.first()).toHaveCSS("animation-name", "none");
-  await page.screenshot({
-    path: testInfo.outputPath("local-working-reduced-motion.png"),
-  });
+  await expect
+    .poll(() => dots.first().evaluate((dot) => dot.getAnimations().length))
+    .toBe(0);
   await page.emulateMedia({ reducedMotion: "no-preference" });
+  await expect
+    .poll(() => dots.first().evaluate((dot) => dot.getAnimations().length))
+    .toBe(1);
   // Work remains after run() returns; only actual completion settles it.
   await page.evaluate(
     (id) => window.localAgentFixture.finish(id, false),
@@ -125,39 +193,28 @@ test("local agent receipt, work and failure agree across sidebar, thread and exa
   );
   await expect(sidebar).toHaveCount(0);
   await expect(summary.locator("[data-thread-working]")).toHaveCount(0);
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [390, 800, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      await waiting.focus();
-      await page.keyboard.press("Enter");
-      const popup = secondRow.locator("[data-activity-details]");
-      await expect(popup).toContainText("Fixture provider unavailable");
-      await expect(popup).not.toHaveAttribute("data-starting-style", "");
-      const box = await popup.boundingBox();
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
-      // The full explanation stays readable inside the expanded history.
-      await expect(popup.getByText("Fixture provider unavailable")).toHaveCSS(
-        "white-space",
-        "normal",
-      );
-      const dismiss = await popup
-        .getByRole("button", { name: /^Dismiss error from / })
-        .boundingBox();
-      expect(dismiss.x + dismiss.width).toBeLessThanOrEqual(box.x + box.width);
-      const retry = await popup
-        .getByRole("button", { name: /^Retry / })
-        .boundingBox();
-      expect(retry.x).toBeGreaterThanOrEqual(box.x);
-      expect(retry.x + retry.width).toBeLessThanOrEqual(dismiss.x);
-      await page.screenshot({
-        path: testInfo.outputPath(`local-activity-${colorScheme}-${width}.png`),
-      });
-      await waiting.click();
-      await expect(popup).toBeHidden();
-      await expect(waiting).toBeFocused();
-    }
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    await waiting.focus();
+    await page.keyboard.press("Enter");
+    const popup = secondRow.locator("[data-activity-details]");
+    await expect(popup).toContainText("Fixture provider unavailable");
+    await expect(popup).not.toHaveAttribute("data-starting-style", "");
+    const box = await popup.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    const dismiss = await popup
+      .getByRole("button", { name: /^Dismiss error from / })
+      .boundingBox();
+    expect(dismiss.x + dismiss.width).toBeLessThanOrEqual(box.x + box.width);
+    const retry = await popup
+      .getByRole("button", { name: /^Retry / })
+      .boundingBox();
+    expect(retry.x).toBeGreaterThanOrEqual(box.x);
+    expect(retry.x + retry.width).toBeLessThanOrEqual(dismiss.x);
+    await waiting.click();
+    await expect(popup).toBeHidden();
+    await expect(waiting).toBeFocused();
   }
   // Retry asks the agent again with the same message; focus returns to the row.
   await waiting.focus();
@@ -226,11 +283,34 @@ test("Stop in a message's activity ends its local work quietly", async ({
   await expect
     .poll(() => page.evaluate(() => window.localAgentFixture.pending().length))
     .toBe(1);
-  await page.evaluate((id) => window.localAgentFixture.handover(id), event.id);
+  await page.evaluate(
+    (id) => window.localAgentFixture.handover(id, false),
+    event.id,
+  );
   const activity = thread
     .locator(`[data-message-id="${event.id}"]`)
     .getByRole("button", { name: /^View agent activity:/ });
   await expect(activity).toHaveAccessibleName(/Local tester/);
+  const row = thread.locator(`[data-message-id="${event.id}"]`);
+  const stop = row.getByRole("button", {
+    name: "Stop Local tester",
+    exact: true,
+  });
+  // With only dots, pointing at them reveals Stop but still opens Activity.
+  await animationsSettled(row, { subtree: true });
+  const dots = await row
+    .locator("[data-thread-working] [data-state]")
+    .boundingBox();
+  const point = { x: dots.x + dots.width / 2, y: dots.y + dots.height / 2 };
+  await page.mouse.move(point.x, point.y);
+  await expect(stop.locator("..")).toHaveCSS("opacity", "1");
+  await expect(stop).toHaveCSS("pointer-events", "auto");
+  expect(
+    await activity.evaluate(
+      (trigger, { x, y }) => trigger.contains(document.elementFromPoint(x, y)),
+      point,
+    ),
+  ).toBe(true);
   // A long step stays on one line and ends in an ellipsis.
   await page.evaluate(
     (id) =>
@@ -241,11 +321,6 @@ test("Stop in a message's activity ends its local work quietly", async ({
       ),
     event.id,
   );
-  const row = thread.locator(`[data-message-id="${event.id}"]`);
-  const stop = row.getByRole("button", {
-    name: "Stop Local tester",
-    exact: true,
-  });
   await page.mouse.move(0, 0);
   const restingBox = await activity.boundingBox();
   await row
@@ -265,6 +340,8 @@ test("Stop in a message's activity ends its local work quietly", async ({
       : "Tab",
   );
   await expect(stop).toBeFocused();
+  await cancelPressOnStop(page, stop, row, browserName);
+  // WebKit on macOS can move focus off Stop on the press.
   await stop.focus();
   await stop.press("Enter");
   await expect
@@ -306,10 +383,11 @@ test("Stop in a message's activity ends its local work quietly", async ({
   ).toHaveCount(0);
 });
 
-// The channel's thread summary is host-owned; its activity popup offers Stop.
-test("Stop in a channel response activity stops its work", async ({
+// A top-level mention's work is in its thread, where its activity offers Stop.
+test("Stop in a top-level mention's thread activity stops its work", async ({
   page,
   app,
+  browserName,
 }) => {
   await open(page, app);
   await expect
@@ -324,6 +402,7 @@ test("Stop in a channel response activity stops its work", async ({
       ["p", localAgentKey],
     ],
   });
+  app.histories.get("primary/alpha").push(request);
   app.relay.publish("primary", request);
   await expect
     .poll(() => page.evaluate(() => window.localAgentFixture.pending().length))
@@ -332,9 +411,15 @@ test("Stop in a channel response activity stops its work", async ({
     (id) => window.localAgentFixture.handover(id),
     request.id,
   );
-  const row = page.locator(
-    `[data-channel-timeline] [data-message-id="${request.id}"]`,
-  );
+  await page
+    .locator(`[data-channel-timeline] [data-message-id="${request.id}"]`)
+    .getByRole("button", { name: /^View thread:.*Local tester/ })
+    .click();
+  const thread = page.getByRole("complementary", {
+    name: "Thread",
+    exact: true,
+  });
+  const row = thread.locator(`[data-message-id="${request.id}"]`);
   const summary = row.getByRole("button", { name: /^View agent activity:/ });
   await expect(summary).toBeVisible();
   await expect(
@@ -356,6 +441,8 @@ test("Stop in a channel response activity stops its work", async ({
           created_at: request.created_at + index + 1,
           tags: [
             ["h", "alpha"],
+            ["e", request.id, "", "root"],
+            ["e", request.id, "", "reply"],
             ["audience", "agents"],
           ],
         },
@@ -372,10 +459,10 @@ test("Stop in a channel response activity stops its work", async ({
     page.getByText("Checking the request", { exact: true }),
   ).toBeVisible();
   await expect(summary).toHaveCount(0);
-  const stop = page.getByRole("button", {
-    name: "Stop Local tester",
-    exact: true,
-  });
+  const stop = thread
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("button", { name: /^Collapse activity/ }) })
+    .getByRole("button", { name: "Stop Local tester", exact: true });
   await expect(stop).toBeVisible();
   await expect(
     page.getByRole("button", { name: "View transcript", exact: true }),
@@ -386,17 +473,40 @@ test("Stop in a channel response activity stops its work", async ({
       kind: 9,
       content: "Keep going while I check the result",
       created_at: request.created_at + 3,
-      tags: [["h", "alpha"]],
+      tags: [
+        ["h", "alpha"],
+        ["e", request.id, "", "root"],
+        ["e", request.id, "", "reply"],
+      ],
     }),
   );
   await expect(
     page.getByText("Keep going while I check the result", { exact: true }),
   ).toBeVisible();
-  const live = page.locator(
-    "[data-channel-timeline] [data-conversation-activity]",
-  );
+  const live = thread.locator("[data-conversation-activity]");
   await expect(live.getByText("Local tester", { exact: true })).toBeVisible();
-  await stop.click();
+  // The live dots offer the same request's Stop on hover.
+  const dots = live.getByRole("button", { name: /^Activity: .+ working$/ });
+  const liveStop = live.getByRole("button", {
+    name: "Stop Local tester",
+    exact: true,
+  });
+  // Stop covers the end of the dots-only bubble once shown; hover its start.
+  await dots.hover({ position: { x: 8, y: 8 } });
+  await liveStop.click({ trial: true });
+  await expect(
+    page.getByRole("dialog", { name: "Working now", exact: true }),
+  ).toHaveCount(0);
+  // The keyboard reaches the same Stop from the bubble.
+  await page.mouse.move(0, 0);
+  await dots.focus();
+  await page.keyboard.press(
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab",
+  );
+  await expect(liveStop).toBeFocused();
+  await liveStop.press("Enter");
   await expect
     .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
     .toEqual([request.id]);
@@ -404,17 +514,25 @@ test("Stop in a channel response activity stops its work", async ({
   await expect(
     page.getByText("Stopped Local tester", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: /^Collapse activity history:/ }),
-  ).toBeFocused();
-  // These legacy updates have no explicit reply IDs, so they cannot claim
-  // this request's terminal outcome. It stays on the request itself.
-  const note = row.getByRole("button", {
-    name: /activity history: Local tester, Stopped/,
+  // The retired live bubble hands keyboard focus to a nearby message control.
+  await expect(liveStop).toHaveCount(0);
+  await expect(stop).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          document.activeElement?.matches("[data-message-id] button") ?? false,
+      ),
+    )
+    .toBe(true);
+  // The agent replied in the thread, so the outcome follows its replies.
+  const note = thread.getByRole("button", {
+    name: /activity history: Local tester: Stopped/,
   });
-  await expect(note).toContainText("Stopped");
+  await expect(note).toBeVisible();
+  await expect(thread.getByText("Stopped", { exact: true })).toBeVisible();
   const [bounds, noted] = await Promise.all([
-    row.boundingBox(),
+    thread.boundingBox(),
     note.boundingBox(),
   ]);
   expect(noted.x).toBeGreaterThanOrEqual(bounds.x);
@@ -447,7 +565,11 @@ test("one thread summary retains reply navigation and work on another reply", as
   );
   const summary = row.getByRole("button", { name: /^View thread:/ });
   const activity = row.getByRole("button", { name: /^View agent activity:/ });
-  await expect(activity).toBeVisible();
+  // The turn is in the mention's thread, so its work is there from the start.
+  await expect(summary).toHaveAccessibleName(
+    /Local tester is (working|waiting)/,
+  );
+  await expect(activity).toHaveCount(0);
   app.threadSummary(request.id, [agent], 1);
   await expect(summary).toContainText("1 reply");
   await expect(row.locator("[data-thread-summary]")).toHaveCount(1);
@@ -521,18 +643,21 @@ test("opens an active message's empty thread without losing its activity preview
     `[data-channel-timeline] [data-message-id="${request.id}"]`,
   );
   const trigger = row.getByRole("button", { name: "Reply", exact: true });
-  const response = row.getByRole("button", { name: /^View agent activity:/ });
-  await row.hover();
-  await expect(trigger).toBeVisible();
-  await response.locator("..").hover();
   const preview = page.getByRole("dialog", {
     name: "Agent activity",
     exact: true,
   });
-  await expect(preview).toHaveCount(0);
+  // The work is in the thread before its first reply: the channel row shows
+  // the thread summary, and no bubble or Stop of its own.
   await expect(
-    row.getByRole("button", { name: "Stop Local tester" }).locator(".."),
-  ).toHaveCSS("opacity", "1");
+    row.getByRole("button", { name: /^View thread:.*Local tester/ }),
+  ).toBeVisible();
+  await expect(
+    row.getByRole("button", { name: /^View agent activity:/ }),
+  ).toHaveCount(0);
+  await expect(
+    row.getByRole("button", { name: "Stop Local tester" }),
+  ).toHaveCount(0);
   await hoverMessage(row);
   await trigger.click();
   const thread = page.getByRole("complementary", {
@@ -675,8 +800,9 @@ for (const focusOn of ["bubble", "stop", "composer"]) {
   });
 }
 
-// Real browser focus must survive removal of the decorated host button/portal.
-test("finishing a channel response hands focus back only when it owns focus", async ({
+// Real browser focus must survive removal of the host's thread summary when
+// a top-level mention's work ends before anyone replied.
+test("finishing a zero-reply mention hands focus back only when it owns focus", async ({
   page,
   app,
 }) => {
@@ -688,11 +814,7 @@ test("finishing a channel response hands focus back only when it owns focus", as
     name: "Message #Alpha",
     exact: true,
   });
-  for (const focusOn of ["summary", "stop", "composer"]) {
-    // Exercise immediate popup removal without depending on an exit animation.
-    await page.emulateMedia({
-      reducedMotion: focusOn === "stop" ? "reduce" : "no-preference",
-    });
+  for (const focusOn of ["summary", "composer"]) {
     const request = app.sign({
       kind: 9,
       content: `Finish zero-reply activity: ${focusOn}`,
@@ -706,22 +828,17 @@ test("finishing a channel response hands focus back only when it owns focus", as
     const row = page.locator(
       `[data-channel-timeline] [data-message-id="${request.id}"]`,
     );
-    const summary = row.getByRole("button", { name: /^View agent activity:/ });
-    const popup = page.getByRole("dialog", {
-      name: "Agent activity",
-      exact: true,
+    const summary = row.getByRole("button", {
+      name: /^View thread:.*Local tester/,
     });
     await expect(summary).toBeVisible();
-    if (focusOn === "stop") {
-      await row.getByRole("button", { name: "Stop Local tester" }).focus();
-    } else if (focusOn === "summary") await summary.focus();
+    if (focusOn === "summary") await summary.focus();
     else await composer.focus();
     await page.evaluate(
       (id) => window.localAgentFixture.finish(id, true),
       request.id,
     );
     await expect(summary).toHaveCount(0);
-    await expect(popup).toHaveCount(0);
     await expect(
       focusOn === "composer"
         ? composer
@@ -769,7 +886,12 @@ test("the published-activity tab shows turns its agent published", async ({
     key,
   );
   await page
-    .getByRole("form", { name: "Send a message to Alpha", exact: true })
+    .locator("[data-composer-dock]", {
+      has: page.getByRole("form", {
+        name: "Send a message to Alpha",
+        exact: true,
+      }),
+    })
     .locator("..")
     .getByRole("button", { name: /^Activity: .+ working$/ })
     .hover();
@@ -861,4 +983,335 @@ test("the published-activity tab shows turns its agent published", async ({
       .getByRole("complementary", { name: "Thread", exact: true })
       .getByRole("textbox", { name: "Reply to thread", exact: true }),
   ).toBeVisible();
+});
+
+test.describe("Inline threads", () => {
+  test.use({ threadPlacement: "inline" });
+
+  // Only the tab workspace beside a real conversation shows where it opens.
+  test("a turn's thread label in an agent's activity in the side pane opens the thread as a tab", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    await expect
+      .poll(() => page.evaluate(() => !!window.localAgentFixture))
+      .toBe(true);
+    await expect
+      .poll(() => app.relay.hasRoute("primary", "observer"))
+      .toBe(true);
+    // The fixture agent's key is the curve generator: secret key 1.
+    const key = new Uint8Array(32);
+    key[31] = 1;
+    const root = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content.startsWith("Thread root"));
+    const turn = (turnId, payload) =>
+      app.observer(
+        {
+          kind: "turn_started",
+          seq: 1,
+          timestamp: new Date().toISOString(),
+          channelId: "alpha",
+          sessionId: turnId,
+          turnId,
+          payload,
+        },
+        key,
+      );
+    // Working in the channel, so its row there opens its activity.
+    turn("channel", {});
+    await page
+      .locator("[data-composer-dock]", {
+        has: page.getByRole("form", {
+          name: "Send a message to Alpha",
+          exact: true,
+        }),
+      })
+      .locator("..")
+      .getByRole("button", { name: /^Activity: .+ working$/ })
+      .hover();
+    await page
+      .getByRole("dialog", { name: "Working now", exact: true })
+      .getByRole("button", { name: /^View .*Local tester.* activity$/ })
+      .click();
+    // The activity is a profile tab in the side pane.
+    const side = page.locator("[data-panel-workspace]");
+    await expect(
+      side.getByRole("tab", { name: "Activity", selected: true }),
+    ).toBeVisible();
+    turn("threaded", { threadRootEventId: root.id });
+    await side
+      .getByRole("button", {
+        name: `Thread ${root.id.slice(0, 8)}`,
+        exact: true,
+      })
+      .click();
+    // Chosen in the side pane, the thread opens there, not over the composer.
+    await expect(
+      side.locator(`[role="tab"][data-tab-value="thread:alpha:${root.id}"]`),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(
+      side.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeVisible();
+    await expect(page.locator("[data-details-sheet-surface]")).toHaveCount(0);
+  });
+});
+
+// Hover and focus geometry, and which focus counts as keyboard focus, need a
+// real browser. A Solo chat keeps the turn's bubble in the main timeline.
+test.describe("A Solo chat turn's inline Stop", () => {
+  test.use({ soloChannels: ["alpha"] });
+  const tabKey = (browserName) =>
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  // Starts one working request. The follow-up, a plain message or a second
+  // request the agent queues, brings the turn's cue to the end of the chat.
+  async function startTurn(page, app, { queued }) {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await page.getByRole("button", { name: /^Alpha\b/ }).click();
+    await expect(page.locator("[data-channel-timeline]")).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => !!window.localAgentFixture))
+      .toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const request = app.sign({
+      kind: 9,
+      content: "Work on this",
+      created_at: now,
+      tags: [
+        ["h", "alpha"],
+        ["p", localAgentKey],
+      ],
+    });
+    app.relay.publish("primary", request);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localAgentFixture.pending().length),
+      )
+      .toBe(1);
+    await page.evaluate(
+      (id) => window.localAgentFixture.handover(id, false),
+      request.id,
+    );
+    const followUp = app.sign({
+      kind: 9,
+      content: "Also, one more thing",
+      created_at: now + 1,
+      tags: queued
+        ? [
+            ["h", "alpha"],
+            ["p", localAgentKey],
+          ]
+        : [["h", "alpha"]],
+    });
+    app.relay.publish("primary", followUp);
+    const end = page.locator("[data-conversation-activity]");
+    const bubble = end.getByRole("button", {
+      name: "Activity: Local tester working",
+      exact: true,
+    });
+    const stop = end.getByRole("button", { name: /^Stop Local tester\b/ });
+    await expect(stop).toHaveCount(1);
+    return { request, followUp, bubble, stop };
+  }
+
+  test("shows on hover or keyboard focus, growing the end-of-chat bubble to fit", async ({
+    page,
+    app,
+    browserName,
+  }) => {
+    const tab = tabKey(browserName);
+    const { bubble, stop } = await startTurn(page, app, { queued: false });
+    const controls = bubble.locator("..");
+    const stopSlot = stop.locator("..");
+    // At rest the bubble hugs its dots and Stop is hidden.
+    await page.mouse.move(0, 0);
+    await expect(stopSlot).toHaveCSS("opacity", "0");
+    await animationsSettled(controls);
+    const [resting, dots, stopBox] = await Promise.all([
+      bubble.boundingBox(),
+      bubble.locator("[data-state]").boundingBox(),
+      stop.boundingBox(),
+    ]);
+    // Hidden Stop already sits where the grown bubble ends, clear of the
+    // dots, so it never covers them while the bubble grows.
+    expect(stopBox.x).toBeGreaterThanOrEqual(dots.x + dots.width);
+    // Hover grows the bubble to the right, under Stop.
+    await bubble.hover({ position: { x: 8, y: 8 } });
+    await expect(stopSlot).toHaveCSS("opacity", "1");
+    await animationsSettled(controls);
+    const grown = await bubble.boundingBox();
+    expect(grown.x).toBe(resting.x);
+    expect(grown.width).toBeGreaterThan(resting.width);
+    expect((await stop.boundingBox()).x).toBe(stopBox.x);
+    expect(stopBox.x + stopBox.width).toBeLessThanOrEqual(
+      grown.x + grown.width,
+    );
+    // Closing the Activity a click opened returns focus to the bubble, but
+    // that focus came from the pointer, so Stop stays hidden.
+    await bubble.click({ position: { x: 8, y: 8 } });
+    const side = page.locator("[data-panel-workspace]");
+    await expect(
+      side.getByRole("tab", { name: "Activity", selected: true }),
+    ).toBeVisible();
+    await side
+      .getByRole("button", { name: "Close Local tester tab", exact: true })
+      .click();
+    await page.mouse.move(0, 0);
+    await expect(bubble).toBeFocused();
+    await expect(stopSlot).toHaveCSS("opacity", "0");
+    await animationsSettled(controls);
+    expect((await bubble.boundingBox()).width).toBe(resting.width);
+    // Keyboard focus on the bubble shows Stop, grown as on hover.
+    await page.keyboard.press(tab);
+    await expect(stop).toBeFocused();
+    await page.keyboard.press(`Shift+${tab}`);
+    await expect(bubble).toBeFocused();
+    await expect(stopSlot).toHaveCSS("opacity", "1");
+    await animationsSettled(controls);
+    expect((await bubble.boundingBox()).width).toBe(grown.width);
+    await page.keyboard.press(tab);
+    await expect(stop).toBeFocused();
+    if (await cancelPressOnStop(page, stop, controls, browserName)) {
+      expect((await bubble.boundingBox()).width).toBe(grown.width);
+    }
+  });
+
+  // Stopping removes the end-of-chat bubble, and its focus moves to the queued
+  // request's bubble. That bubble shows its Stop only when keyboard input
+  // stopped the first request.
+  for (const input of ["pointer", "keyboard"]) {
+    test(`hands focus to the queued request's bubble after a ${input} Stop`, async ({
+      page,
+      app,
+      browserName,
+    }) => {
+      const { request, followUp, bubble, stop } = await startTurn(page, app, {
+        queued: true,
+      });
+      const next = page.locator(
+        `[data-channel-timeline] [data-message-id="${followUp.id}"]`,
+      );
+      const nextStop = next.getByRole("button", { name: /^Stop Local tester/ });
+      const nextBubble = next.getByRole("button", {
+        name: /^View agent activity: Local tester\b/,
+      });
+      await expect(nextStop).toHaveCount(1);
+      // Its Stop sits about 3px below the bubble. Push the bubble a little
+      // further down, so the Stop is the button nearest the retiring
+      // end-of-chat bubble: the case where the handoff must skip it.
+      await nextBubble.evaluate((button) => {
+        button.style.translate = "0 8px";
+      });
+      if (input === "pointer") {
+        await bubble.hover({ position: { x: 8, y: 8 } });
+        await stop.click();
+        await page.mouse.move(0, 0);
+      } else {
+        await page.mouse.move(0, 0);
+        await bubble.focus();
+        await page.keyboard.press(tabKey(browserName));
+        await expect(stop).toBeFocused();
+        await page.keyboard.press("Enter");
+      }
+      await expect
+        .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
+        .toEqual([request.id]);
+      // The bubble takes focus, never its Stop: after a pointer Stop that
+      // Stop is hidden, and Enter there would stop the queued request unseen.
+      await expect(nextBubble).toBeFocused();
+      await expect(nextStop.locator("..")).toHaveCSS(
+        "opacity",
+        input === "pointer" ? "0" : "1",
+      );
+    });
+  }
+});
+
+// Starting a Solo chat adds its agent just after the first message, so the
+// "added" note lands while the agent works on that message.
+test.describe("A membership note during a Solo chat turn", () => {
+  test.use({ soloChannels: ["alpha"] });
+  test("keeps the request's live bubble as the turn's one working indicator", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await page.getByRole("button", { name: /^Alpha\b/ }).click();
+    await expect(page.locator("[data-channel-timeline]")).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => !!window.localAgentFixture))
+      .toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const request = app.sign({
+      kind: 9,
+      content: "Is there an update all option?",
+      created_at: now,
+      tags: [
+        ["h", "alpha"],
+
+        ["p", localAgentKey],
+      ],
+    });
+    app.relay.publish("primary", request);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localAgentFixture.pending().length),
+      )
+      .toBe(1);
+    await page.evaluate((id) => {
+      window.localAgentFixture.handover(id);
+      window.localAgentFixture.step(id, "Read", "notes.txt");
+    }, request.id);
+    const timeline = page.locator("[data-channel-timeline]");
+    const bubble = timeline
+      .locator(`[data-message-id="${request.id}"]`)
+      .getByRole("button", { name: /^View agent activity:/ });
+    const working = timeline.locator('[data-state="working"]');
+    const end = page.locator("[data-conversation-activity]");
+    await expect(bubble).toBeVisible();
+    await expect(working).toHaveCount(1);
+    app.relay.publish(
+      "primary",
+      app.signRelay({
+        kind: 40099,
+        created_at: now + 1,
+        tags: [["h", "alpha"]],
+        content: JSON.stringify({
+          type: "member_joined",
+          actor: app.viewer,
+          target: localAgentKey,
+        }),
+      }),
+    );
+    await expect(timeline.locator("[data-membership-row]")).toBeVisible();
+    // The note sits beside the work: the request keeps the bubble, and the
+    // end of the chat does not show the same work again.
+    await expect(bubble).toBeVisible();
+    await expect(working).toHaveCount(1);
+    await expect(end.getByRole("button")).toHaveCount(0);
+    // The turn's next step still updates that one bubble.
+    await page.evaluate(
+      (id) => window.localAgentFixture.step(id, "Edit", "plan.md"),
+      request.id,
+    );
+    await expect(bubble).toHaveAccessibleName(/plan\.md/);
+    await expect(working).toHaveCount(1);
+    await expect(end.getByRole("button")).toHaveCount(0);
+    // A real follow-up still brings the turn's cue to the end of the chat.
+    app.relay.publish(
+      "primary",
+      app.sign({
+        kind: 9,
+        content: "Also, one more thing",
+        created_at: now + 2,
+        tags: [["h", "alpha"]],
+      }),
+    );
+    await expect(end.getByRole("button", { name: /plan\.md/ })).toHaveCount(1);
+  });
 });

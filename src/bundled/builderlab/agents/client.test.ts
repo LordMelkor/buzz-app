@@ -38,6 +38,7 @@ async function fixture(subject = "user", canUseRemoteAgents = true) {
         email: "a@example.com",
         canUseRemoteAgents,
         canUseBuilderlabDecisions: false,
+        canUseHostedTranscription: false,
       },
     }),
     undefined,
@@ -949,7 +950,7 @@ it.each([
   [
     "another key is bound to the account",
     [bound("ab".repeat(32))],
-    "linked to a different Buzz identity",
+    "already has a different Buzz identity",
   ],
   [
     "the key is bound to another account",
@@ -958,7 +959,7 @@ it.each([
       response(challenge),
       response({ error: { code: "pubkey_already_bound" } }, 409),
     ],
-    "linked to a different Builderlab account",
+    "already connected to a different Builderlab account",
   ],
   [
     "the origin is refused",
@@ -970,11 +971,16 @@ it.each([
   ],
 ])("refuses to attest when %s", async (_, replies, message) => {
   const h = await fixture();
+  const settled = vi.fn();
+  const client = createAgentClient(h.session, h.owner, { settled });
   for (const reply of replies)
     vi.mocked(h.host.request).mockResolvedValueOnce(reply);
-  await expect(
-    h.client.activate(row.agent_pubkey, proof, undefined, h.signal),
-  ).rejects.toThrow(message);
+  const attempt = client.activate(row.agent_pubkey, proof, undefined, h.signal);
+  await expect(attempt).rejects.toThrow(message);
+  // Settings offers its action only for the very error it recorded.
+  const [credential, recorded] = settled.mock.calls.at(-1) ?? [];
+  expect(credential).toBe(h.session.credential());
+  await expect(attempt).rejects.toBe(recorded);
   expect(
     vi
       .mocked(h.host.request)

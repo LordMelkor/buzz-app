@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
 import type { LiveCallbacks } from "./live";
 import { keypair, roster, signed, scriptedTransport } from "./testing";
@@ -122,6 +122,37 @@ it("keeps incoming activity readable for a guest without publishing their typing
       }),
     ]);
     expect(h.owner.session.typing.snapshot()).toHaveLength(1);
+  } finally {
+    h.owner.dispose();
+  }
+});
+
+it("settles an own outbox echo without hiding a peer's typing in the same batch", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_800_000_000_000);
+  const h = sender();
+  const peer = keypair();
+  try {
+    const { outbox, typing } = h.owner.session;
+    assert.exists(outbox);
+    await outbox.ready();
+    outbox.send({ kind: 9, content: "hello", tags: [["h", "dm"]] });
+    await vi.waitFor(() => expect(outbox.snapshot()[0]?.signed).toBeDefined());
+    const echo = outbox.snapshot()[0]?.signed;
+    assert.exists(echo);
+
+    const pulse = signed(peer, {
+      kind: 20002,
+      content: "",
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [["h", "dm"]],
+    });
+    h.live.receive([pulse, echo], { phase: "live", channelId: "dm" });
+
+    expect(typing.snapshot()).toEqual([
+      { channelId: "dm", pubkey: peer.pubkey },
+    ]);
+    expect(outbox.snapshot()).toEqual([]);
   } finally {
     h.owner.dispose();
   }

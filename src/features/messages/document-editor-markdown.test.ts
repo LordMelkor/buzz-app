@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfm } from "micromark-extension-gfm";
+import { gfmFromMarkdown } from "mdast-util-gfm";
 import {
   composerSchema as schema,
   projectComposerDocument,
@@ -17,6 +19,33 @@ it("loads formatting into the existing editor and retains its meaning on save", 
   expect(draft.document).toBeDefined();
   expect(semanticTree(fromMarkdown(documentEditorMarkdown(draft)))).toEqual(
     semanticTree(fromMarkdown(markdown)),
+  );
+});
+
+it("round-trips mixed task lists with inline formatting and nested lists", () => {
+  const markdown =
+    "- [ ] Ship ~~v1~~ v2\n- [X] **Test** ~~old version~~\n  1. [ ] Follow up\n- \\[x] Literal marker";
+  const gfmTree = (source: string) =>
+    semanticTree(
+      fromMarkdown(source, {
+        extensions: [gfm()],
+        mdastExtensions: [gfmFromMarkdown()],
+      }),
+    );
+  const draft = documentEditorDraft(markdown);
+  expect(draft.text).toBe(
+    "Ship v1 v2\nTest old version\nFollow up\n[x] Literal marker",
+  );
+  expect(gfmTree(documentEditorMarkdown(draft))).toEqual(gfmTree(markdown));
+});
+
+it.each([
+  ["**outer __inner__ text**", "**outer inner text**"],
+  ["*outer _inner_ text*", "_outer inner text_"],
+  ["~~outer ~inner~ text~~", "~~outer inner text~~"],
+])("loads nested inline formatting: %s", (markdown, normalized) => {
+  expect(documentEditorMarkdown(documentEditorDraft(markdown))).toBe(
+    normalized,
   );
 });
 
@@ -47,12 +76,10 @@ it.each([
   ">",
   "https://example.com",
   "- ```ts\n  const a = 1;\n  ```",
-  "- [x] Completed\n- [ ] Pending",
   "![Image](https://example.com/image.png)",
   "Before [`code`](https://example.com) after",
   "[](https://example.com)\n\nKeep",
   "[![Image](https://example.com/image.png)](https://example.com)",
-  "> - [ ] a\n> - [ ] b",
   "- Item\n\n  | A | B |\n  | --- | --- |\n  | a | b |",
   "> - Item\n>   > ## Heading\n>   > <!-- keep\n>   > this comment -->",
   "> [first\n> `code`](https://example.com)",
@@ -110,7 +137,7 @@ it("falls back to exact table source when their combined cells exceed the reader
 });
 
 it("keeps oversized and deeply nested input as literal source without Markdown parsing", () => {
-  for (const markdown of ["x".repeat(200_000), `${"> ".repeat(1000)}nested`]) {
+  for (const markdown of ["x".repeat(524_289), `${"> ".repeat(1000)}nested`]) {
     const draft = documentEditorDraft(markdown);
     expect(draft.text).toBe(markdown);
     expect(draft.document).toBeUndefined();

@@ -4,14 +4,24 @@ import { ActivityGroupActions } from "./ActivityGroupActions";
 import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import { useActivityFocusHandoff } from "./use-activity-focus-handoff";
 import { useRef, type ReactNode } from "react";
-import { ActivityDisclosure } from "./ActivityDisclosure";
+import {
+  ActivityDisclosure,
+  ExpandedActivityGroupContext,
+} from "./ActivityDisclosure";
+import { useClockPreference } from "../../shared/clock-preference";
+import { formatItemTimestamp } from "../../shared/datetime";
+import { useLocalDay } from "../../shared/use-local-day";
 import {
   ActivityOutcome,
   activityOutcomeLabel,
   activityOutcomeReason,
 } from "./ActivityOutcome";
 import { AgentResponsePreview } from "./AgentResponsePreview";
-import { RemoteAgentHint, RemoteWorkIcon } from "./RemoteAgentHint";
+import {
+  AgentOwnerHint,
+  RemoteAgentHint,
+  RemoteWorkIcon,
+} from "./RemoteAgentHint";
 import { useActivityIndicator } from "./use-activity-indicator";
 import type { RelaySession } from "../relay/session";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
@@ -100,6 +110,22 @@ export function ActivityGroupPreview({
       !group.followingMessage,
     group.workingParticipants,
   );
+  // Expanded, a row whose shown time repeats the row above keeps it only for
+  // assistive technology; with seconds on, every row shows its time.
+  useLocalDay();
+  const { seconds } = useClockPreference();
+  const nowSeconds = Date.now() / 1_000;
+  let previousTime: string | undefined;
+  const repeatsTime = (entry: ChannelMessage) => {
+    if (!expanded || seconds) return false;
+    const time = formatItemTimestamp(entry.createdAt, {
+      withTime: true,
+      nowSeconds,
+    });
+    const repeats = time === previousTime;
+    previousTime = time;
+    return repeats;
+  };
   const primary = history[0]?.authorId ?? row.authorId;
   const profile = profiles.get(primary);
   const named = (id: string) =>
@@ -129,12 +155,23 @@ export function ActivityGroupPreview({
   return (
     <AgentResponsePreview
       name={name}
+      pubkey={primary}
+      canOpenProfile={canOpenActivity}
+      openProfile={openActivity}
       bylineHint={
-        <RemoteAgentHint
-          session={session}
-          viewer={session?.viewer}
-          pubkey={primary}
-        />
+        <>
+          <RemoteAgentHint
+            session={session}
+            viewer={session?.viewer}
+            pubkey={primary}
+          />
+          <AgentOwnerHint
+            session={session}
+            viewer={session?.viewer}
+            pubkey={primary}
+            resolveName={resolveName}
+          />
+        </>
       }
       participants={participants.map((id) => ({
         id,
@@ -222,7 +259,13 @@ export function ActivityGroupPreview({
           ))}
         {renderHistory &&
           history.map((entry) => (
-            <div key={entry.id}>{renderHistory(entry)}</div>
+            <div key={entry.id}>
+              <ExpandedActivityGroupContext.Provider
+                value={repeatsTime(entry) ? "repeat" : "time"}
+              >
+                {renderHistory(entry)}
+              </ExpandedActivityGroupContext.Provider>
+            </div>
           ))}
       </ActivityDisclosure>
     </AgentResponsePreview>

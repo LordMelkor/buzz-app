@@ -11,6 +11,9 @@ import { Header, InlineHeader } from "../shared/design-system/ui/Header";
 import { ToastNotice } from "../shared/design-system/ui/Toast";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
 import { AppearancePreview } from "./AppearancePreview";
+import { AppearanceAvatarPreview } from "./AppearanceAvatarPreview";
+import { Slider } from "../shared/design-system/ui/Slider";
+import { avatarMedia, avatarSource } from "../shared/avatar-source";
 import { Button } from "../shared/design-system/ui/Button";
 import {
   useCallback,
@@ -18,13 +21,20 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import type { Appearance } from "../shared/theme/service";
+import {
+  parseMessageAvatarSize,
+  type Appearance,
+} from "../shared/theme/service";
 
 import {
   setThreadPlacementPreference,
   useThreadPlacementPreference,
 } from "../features/messages/thread-preferences";
 
+import {
+  setDetailsDisplayPreference,
+  useDetailsDisplayPreference,
+} from "../features/messages/details-preference";
 import {
   useFollowUpBehaviorPreference,
   setFollowUpBehaviorPreference,
@@ -34,6 +44,14 @@ import {
   useMessageAutocorrectPreference,
 } from "../features/messages/autocorrect-preference";
 import {
+  setMarkdownAsTypedPreference,
+  useMarkdownAsTypedPreference,
+} from "../features/messages/markdown-input-preference";
+import {
+  setEmoticonPreference,
+  useEmoticonPreference,
+} from "../features/messages/emoticon-preference";
+import {
   setUnreadFirstPreference,
   useUnreadFirstPreference,
 } from "../features/search/unread-first-preference";
@@ -41,7 +59,12 @@ import {
   setMessageSortPreference,
   useMessageSortPreference,
 } from "../features/search/message-sort-preference";
+import {
+  setWorkingPreviewPreference,
+  useWorkingPreviewPreference,
+} from "../features/agents/working-preview-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
+import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
 import {
   setClockPreference,
@@ -68,25 +91,54 @@ function useVerifiedCommunity(relay: Communities["relay"] | undefined) {
   );
 }
 
+/** The connected community's picture and name for the signed-in person, so
+ * the picture size sample shows someone they recognize. */
+function useOwnIdentity(relay: Communities["relay"] | undefined) {
+  const connection = useSyncExternalStore(relay?.subscribe ?? noRelay, () =>
+    relay?.snapshot(),
+  );
+  const session =
+    connection?.status === "ready" ? connection.session : undefined;
+  const profiles = session?.profiles;
+  const viewer = session?.viewer;
+  const profile = useSyncExternalStore(profiles?.subscribe ?? noRelay, () =>
+    viewer ? profiles?.snapshot().get(viewer) : undefined,
+  );
+  return {
+    name: profile?.name.trim() || "You",
+    picture: avatarMedia(avatarSource(profile?.picture), session?.media),
+  };
+}
+
 export function AppearanceSettings({
   appearance,
   active = true,
   autocorrectAvailable = macWebKit(),
+  smoothWheelAvailable = macWebKit(),
   communities,
 }: {
   appearance: Appearance;
   active?: boolean;
   /** Only Mac WebKit applies the composer's autocorrect attribute. */
   autocorrectAvailable?: boolean;
+  /** Only Mac WebKit jumps a whole mouse-wheel notch at once. */
+  smoothWheelAvailable?: boolean;
   communities?: Pick<Communities, "relay"> | undefined;
 }) {
   const followUp = useFollowUpBehaviorPreference();
+  const details = useDetailsDisplayPreference();
   const autocorrect = useMessageAutocorrectPreference();
+  const smoothWheel = smoothWheelPreference.usePreference();
+  const smoothWheelError = smoothWheelPreference.useSaveError();
+  const markdownAsTyped = useMarkdownAsTypedPreference();
+  const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
+  const workingPreview = useWorkingPreviewPreference();
   const messageSort = useMessageSortPreference();
   const clock = useClockPreference();
   const names = useNamePreference();
   const verifiedCommunity = useVerifiedCommunity(communities?.relay);
+  const ownIdentity = useOwnIdentity(communities?.relay);
   const { placement, unsaved } = useThreadPlacementPreference();
   const increaseButton = useRef<HTMLButtonElement>(null);
   const pendingFocus = useRef<HTMLButtonElement | null>(null);
@@ -117,6 +169,8 @@ export function AppearanceSettings({
     contrastError,
     density,
     densityError,
+    avatarSize,
+    avatarSizeError,
   } = useSyncExternalStore(appearance.subscribe, appearance.snapshot);
   return (
     <section aria-labelledby="appearance-settings-title">
@@ -313,6 +367,20 @@ export function AppearanceSettings({
               setClockPreference({ localTimeDetails })
             }
           />
+          <SwitchPreferenceRow
+            label="Show working agents in channel previews"
+            description="Hovering a channel in the sidebar also lists the agents working in it. When off, the channel’s badge still shows when agents are working."
+            checked={workingPreview.enabled}
+            onCheckedChange={setWorkingPreviewPreference}
+          />
+          {smoothWheelAvailable && (
+            <SwitchPreferenceRow
+              label="Smooth mouse-wheel scrolling"
+              description="Mouse-wheel scrolling through messages glides instead of jumping. Trackpad scrolling is unchanged, and Reduce motion turns this off."
+              checked={smoothWheel}
+              onCheckedChange={smoothWheelPreference.set}
+            />
+          )}
         </SettingsGroup>
       </div>
       <div className="mt-section-gap">
@@ -376,6 +444,33 @@ export function AppearanceSettings({
         <div className="mt-4">
           <SettingsGroup>
             <PreferenceRow
+              title="Profile picture size"
+              trailing={(labelProps) => (
+                <Slider
+                  {...labelProps}
+                  value={avatarSize}
+                  options={[
+                    { value: "small", label: "Small" },
+                    { value: "medium", label: "Medium" },
+                    { value: "large", label: "Large" },
+                  ]}
+                  onValueChange={(value) =>
+                    appearance.setAvatarSize(parseMessageAvatarSize(value))
+                  }
+                />
+              )}
+            />
+            <AppearanceAvatarPreview
+              size={avatarSize}
+              density={density}
+              name={ownIdentity.name}
+              picture={ownIdentity.picture}
+            />
+          </SettingsGroup>
+        </div>
+        <div className="mt-4">
+          <SettingsGroup>
+            <PreferenceRow
               title="Message timestamps"
               subtitle="Hidden times stay available to screen readers."
               trailing={
@@ -431,6 +526,30 @@ export function AppearanceSettings({
               />
             )}
             <PreferenceRow
+              title="Your agent’s latest message"
+              subtitle="When your agent’s latest message in a channel or thread is a longer one, open it in full or show its opening summary with Show more, like earlier ones."
+              trailing={
+                <Select
+                  variant="compact"
+                  label="Your agent’s latest message"
+                  value={details.display}
+                  groups={[
+                    {
+                      label: "Show",
+                      options: [
+                        { value: "open", label: "Open" },
+                        { value: "collapsed", label: "Collapsed" },
+                      ],
+                    },
+                  ]}
+                  onValueChange={(value) => {
+                    if (value === "collapsed" || value === "open")
+                      setDetailsDisplayPreference(value);
+                  }}
+                />
+              }
+            />
+            <PreferenceRow
               title="Follow-up behavior"
               subtitle="In Solo, send follow-ups immediately or queue them until the agent finishes its previous response."
               trailing={
@@ -457,7 +576,7 @@ export function AppearanceSettings({
 
             <PreferenceRow
               title="Open threads in"
-              subtitle="New threads open here. Already-open threads stay where you placed them."
+              subtitle="New threads open here. Inline opens threads, profiles and links over the conversation instead of in tabs; calls, canvases and apps still open as tabs. Already-open threads stay where you placed them."
               trailing={
                 <Select
                   variant="compact"
@@ -465,15 +584,20 @@ export function AppearanceSettings({
                   value={placement}
                   groups={[
                     {
-                      label: "Pane",
+                      label: "Open in",
                       options: [
+                        { value: "inline", label: "Inline" },
                         { value: "side", label: "Side pane" },
                         { value: "main", label: "Main pane" },
                       ],
                     },
                   ]}
                   onValueChange={(value) => {
-                    if (value === "main" || value === "side")
+                    if (
+                      value === "inline" ||
+                      value === "main" ||
+                      value === "side"
+                    )
                       setThreadPlacementPreference(value);
                   }}
                 />
@@ -487,6 +611,18 @@ export function AppearanceSettings({
                 onCheckedChange={setMessageAutocorrectPreference}
               />
             )}
+            <SwitchPreferenceRow
+              label="Disable formatting while typing"
+              description="Bold, code, lists and other Markdown stay as plain characters until you send. Pasted text arrives without formatting, and the formatting toolbar and shortcuts are turned off."
+              checked={markdownAsTyped.enabled}
+              onCheckedChange={setMarkdownAsTypedPreference}
+            />
+            <SwitchPreferenceRow
+              label="Convert emoticons to emoji"
+              description="An emoticon typed as its own word, such as :D or <3, becomes its emoji when you press Space or Enter."
+              checked={emoticons.enabled}
+              onCheckedChange={setEmoticonPreference}
+            />
             <SwitchPreferenceRow
               label="Show unread first in search"
               description="With nothing typed, search leads with unread channels and DMs and selects the newest."
@@ -532,6 +668,19 @@ export function AppearanceSettings({
             </Button>
           </ToastNotice>
         )}
+        {active && details.unsaved && (
+          <ToastNotice
+            title="Latest message preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device."
+          >
+            <Button
+              size="sm"
+              onClick={() => setDetailsDisplayPreference(details.display)}
+            >
+              Retry saving latest message preference
+            </Button>
+          </ToastNotice>
+        )}
         {active && followUp.unsaved && (
           <ToastNotice
             title="Follow-up preference wasn’t saved"
@@ -572,6 +721,66 @@ export function AppearanceSettings({
               }
             >
               Retry saving spelling correction
+            </Button>
+          </ToastNotice>
+        )}
+        {active && smoothWheelError && (
+          <ToastNotice
+            title="Scrolling preference wasn’t saved"
+            description={smoothWheelError}
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => smoothWheelPreference.set(smoothWheel)}
+            >
+              Retry saving smooth scrolling
+            </Button>
+          </ToastNotice>
+        )}
+        {active && markdownAsTyped.unsaved && (
+          <ToastNotice
+            title="Formatting preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() =>
+                setMarkdownAsTypedPreference(markdownAsTyped.enabled)
+              }
+            >
+              Retry saving formatting preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && emoticons.unsaved && (
+          <ToastNotice
+            title="Emoticon preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setEmoticonPreference(emoticons.enabled)}
+            >
+              Retry saving emoticon preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && workingPreview.unsaved && (
+          <ToastNotice
+            title="Channel preview preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() =>
+                setWorkingPreviewPreference(workingPreview.enabled)
+              }
+            >
+              Retry saving channel preview preference
             </Button>
           </ToastNotice>
         )}
@@ -634,6 +843,19 @@ export function AppearanceSettings({
           >
             <Button size="sm" onClick={() => appearance.setDensity(density)}>
               Retry saving message density
+            </Button>
+          </ToastNotice>
+        )}
+        {active && avatarSizeError && (
+          <ToastNotice
+            title="Profile picture size wasn’t saved"
+            description={avatarSizeError}
+          >
+            <Button
+              size="sm"
+              onClick={() => appearance.setAvatarSize(avatarSize)}
+            >
+              Retry saving profile picture size
             </Button>
           </ToastNotice>
         )}

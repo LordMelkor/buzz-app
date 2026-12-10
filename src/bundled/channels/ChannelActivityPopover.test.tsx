@@ -11,6 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { ChannelActivityPopover } from "./ChannelActivityPopover";
+import { setWorkingPreviewPreference } from "../../features/agents/working-preview-preference";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ChannelSidebarRows } from "../../features/channel-navigation/ChannelSidebarRows";
 import type { RelaySession } from "../../features/relay/session";
@@ -24,7 +25,10 @@ import type { InboxFeedSnapshot } from "../../features/relay/inbox-feed";
 import type { ChannelQueries } from "../../features/relay/contracts";
 import type { RelayEvent } from "../../features/relay/events";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 const settled: InboxFeedSnapshot = { status: "ready", incomplete: [] };
 // No message's edits or deletions are still being checked.
@@ -39,7 +43,16 @@ test("closes activity while its row exits and does not reopen on re-entry", asyn
     freshness: "observed",
   };
   const session = {
-    unread: { activity: () => snapshot, subscribeActivity: () => () => {} },
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
     agentActivity: {
       snapshot: () => ({ records: [], turns: [], typing: [] }),
       subscribe: () => () => {},
@@ -100,7 +113,16 @@ test("mouse presses do not pin the hover preview open, and only hover marks it a
     freshness: "observed",
   };
   const session = {
-    unread: { activity: () => snapshot, subscribeActivity: () => () => {} },
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
     profiles: {
       snapshot: () => new Map(),
       subscribe: () => () => {},
@@ -168,6 +190,12 @@ test("activity keeps profile loading lazy, explains stale results and opens the 
     },
     unread: {
       activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
       subscribeActivity: () => () => {},
       markThrough,
     },
@@ -233,6 +261,72 @@ test("activity keeps profile loading lazy, explains stale results and opens the 
   );
 });
 
+test("dates unread activity by day count for under a week, then by date, with the year outside this year", async () => {
+  const user = userEvent.setup();
+  // Local noon keeps each calendar day the same in every time zone.
+  const now = new Date(2026, 10, 16, 12).getTime() / 1000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+  const thread = (preview: string, createdAt: number): ThreadActivityItem => ({
+    channelId: "studio",
+    rootId: preview,
+    latestMessageId: preview,
+    authorId: "alex",
+    createdAt,
+    preview,
+    unreadCount: 1,
+  });
+  const snapshot: ThreadActivitySnapshot = {
+    channelId: "studio",
+    items: [
+      thread("Under a week", now - 604799),
+      thread("A week", now - 604800),
+      thread("Another year", new Date(2023, 10, 14, 12).getTime() / 1000),
+    ],
+    coverage: "observed",
+    freshness: "observed",
+  };
+  const profiles = new Map([["alex", { name: "Alex" }]]);
+  const session = {
+    agentChoices: { snapshot: () => ({ identities: [] }) },
+    unread: { activity: () => snapshot, subscribeActivity: () => () => {} },
+    profiles: {
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    inboxFeed: settledFeed,
+  } as unknown as RelaySession;
+  try {
+    render(
+      <ChannelActivityPopover
+        session={session}
+        channelId="studio"
+        channelName="Studio"
+        trigger={<Button>Activity</Button>}
+        onOpenThread={vi.fn()}
+        onOpenMention={vi.fn()}
+      />,
+    );
+    screen.getByRole("button", { name: "Activity" }).focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("dialog", { name: "Activity in Studio" });
+    for (const [preview, time] of [
+      ["Under a week", "6d"],
+      ["A week", "Nov 9"],
+      ["Another year", "Nov 14, 2023"],
+    ] as const)
+      expect(
+        within(
+          screen.getByRole("button", {
+            name: `Open unread thread from Alex: ${preview}`,
+          }),
+        ).getByText(time),
+      ).toBeVisible();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test("unread mentions open activity alone, list above threads, open by message and read by message", async () => {
   const user = userEvent.setup();
   const mention: MentionActivityItem = {
@@ -274,6 +368,12 @@ test("unread mentions open activity alone, list above threads, open by message a
     agentChoices: { snapshot: () => ({ identities: [] }) },
     unread: {
       activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
       subscribeActivity: (_: string, listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -342,6 +442,134 @@ test("unread mentions open activity alone, list above threads, open by message a
   expect(ensure).toHaveBeenLastCalledWith(["sam", "alex"], "background");
 });
 
+test("threads only agents replied to fold into one row that expands in place, and hidden working agents stay out", async () => {
+  setWorkingPreviewPreference(false);
+  const user = userEvent.setup();
+  const agent = "a".repeat(64);
+  const thread = (
+    rootId: string,
+    authorId: string,
+    preview: string,
+    createdAt: number,
+    marks: Partial<ThreadActivityItem> = {},
+  ): ThreadActivityItem => ({
+    channelId: "studio",
+    rootId,
+    latestMessageId: `${rootId}-reply`,
+    authorId,
+    createdAt,
+    preview,
+    unreadCount: 1,
+    ...marks,
+  });
+  const helper = "b".repeat(64);
+  const report = thread("report", agent, "The telemetry work is complete", 5, {
+    agentsOnly: true,
+    replyAuthorIds: [agent, helper],
+  });
+  const snapshot: ThreadActivitySnapshot = {
+    channelId: "studio",
+    items: [
+      report,
+      thread("person", "alex", "Please review the designs", 4),
+      thread("asked", agent, "@you which branch?", 3, {
+        agentsOnly: true,
+        mention: {
+          channelId: "studio",
+          messageId: "asked-reply",
+          authorId: agent,
+          createdAt: 3,
+          preview: "@you which branch?",
+        },
+      }),
+      thread("checks", agent, "CI is green again", 2, { agentsOnly: true }),
+    ],
+    coverage: "observed",
+    freshness: "observed",
+  };
+  const openThread = vi.fn();
+  const ensure = vi.fn(async () => {});
+  const profiles = new Map([
+    [agent, { name: "Zoord", isAgent: true }],
+    ["alex", { name: "Alex" }],
+  ]);
+  const session = {
+    agentChoices: { snapshot: () => ({ identities: [] }) },
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
+    agentActivity: {
+      snapshot: () => ({ records: [], turns: [], typing: [] }),
+      subscribe: () => () => {},
+    },
+    profiles: {
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+      ensure,
+    },
+    inboxFeed: settledFeed,
+    media: (url: string) => url,
+  } as unknown as RelaySession;
+  render(
+    <ChannelActivityPopover
+      session={session}
+      channelId="studio"
+      channelName="Studio"
+      trigger={<Button>Activity</Button>}
+      agents={[agent]}
+      onOpenThread={openThread}
+      onOpenMention={vi.fn()}
+    />,
+  );
+  await user.hover(screen.getByRole("button", { name: "Activity" }));
+  const popup = await screen.findByRole("dialog", {
+    name: "Activity in Studio",
+  });
+  // Opening loads every reply author a fold depends on, not only the newest.
+  expect(ensure).toHaveBeenCalledExactlyOnceWith(
+    expect.arrayContaining([agent, "alex", helper]),
+    "background",
+  );
+  expect(
+    within(popup)
+      .getAllByRole("region")
+      .map((section) => section.getAttribute("aria-label")),
+  ).toEqual(["Unread threads"]);
+  const rows = () =>
+    within(popup)
+      .getAllByRole("button", { name: /^Open unread thread|agent updates$/ })
+      .map((row) => row.getAttribute("aria-label") ?? row.textContent);
+  // A person's reply and an agent's mention stay listed; the rest fold last.
+  expect(rows()).toEqual([
+    "Open unread thread from Alex: Please review the designs",
+    "Open unread thread from Zoord: @you which branch?",
+    "2 threads with agent updates",
+  ]);
+  const fold = screen.getByRole("button", {
+    name: "2 threads with agent updates",
+  });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  await user.click(fold);
+  expect(fold).toHaveAttribute("aria-expanded", "true");
+  expect(rows().slice(3)).toEqual([
+    "Open unread thread from Zoord: The telemetry work is complete",
+    "Open unread thread from Zoord: CI is green again",
+  ]);
+  await user.click(
+    screen.getByRole("button", {
+      name: "Open unread thread from Zoord: The telemetry work is complete",
+    }),
+  );
+  expect(openThread).toHaveBeenCalledExactlyOnceWith(report);
+});
+
 test("a mention whose edits or deletions are unchecked shows the Inbox placeholder until they settle", async () => {
   const user = userEvent.setup();
   const body = "@you can you sign off?";
@@ -394,7 +622,16 @@ test("a mention whose edits or deletions are unchecked shows the Inbox placehold
   const profiles = new Map([["sam", { name: "Sam" }]]);
   const session = {
     agentChoices: { snapshot: () => ({ identities: [] }) },
-    unread: { activity: () => snapshot, subscribeActivity: () => () => {} },
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
     profiles: {
       snapshot: () => profiles,
       subscribe: () => () => {},
@@ -514,6 +751,12 @@ test("working agents open their thread when linked, otherwise the conversation",
     },
     unread: {
       activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
       subscribeActivity: () => () => {},
     },
     profiles: { ensure },
@@ -535,7 +778,12 @@ test("working agents open their thread when linked, otherwise the conversation",
       onOpenMention={vi.fn()}
     />,
   );
+  // Working agents alone open no card while the viewer hides them there.
+  setWorkingPreviewPreference(false);
   screen.getByRole("button", { name: "Activity" }).focus();
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  act(() => setWorkingPreviewPreference(true));
   await user.keyboard("{Enter}");
   expect(
     screen.getByRole("region", { name: "Agents working now" }),
@@ -610,6 +858,12 @@ test("a typing agent still opens its profile activity while Agent Activity is of
     },
     unread: {
       activity: () => unread,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
       subscribeActivity: () => () => {},
     },
     profiles: { ensure: vi.fn(async () => {}) },
@@ -663,6 +917,12 @@ test("a press while there is no activity does not block the hover preview once a
   const session = {
     unread: {
       activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
       subscribeActivity: (_: string, listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);

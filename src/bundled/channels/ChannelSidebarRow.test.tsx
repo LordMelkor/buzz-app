@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   createEvent,
   fireEvent,
@@ -9,7 +10,14 @@ import {
   screen,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import {
+  ChannelNavigationProvider,
+  useChannelNavigation,
+  type ChannelRowButton,
+} from "../../features/channel-navigation/ChannelNavigationState";
+import type { ChannelSummary } from "../../features/relay/contracts";
+import type { RelayData } from "../../features/relay/service";
 import {
   SPRING_LOAD_DELAY_MS,
   SPRING_LOAD_GRACE_MS,
@@ -98,6 +106,31 @@ it("skips an exiting neighbor when removing a DM", async () => {
   );
   expect(screen.getByRole("button", { name: "Bob" })).toHaveFocus();
 });
+it("draws a tile as its identity alone, named and selectable, with its unread on top", async () => {
+  const onSelect = vi.fn();
+  render(
+    <ChannelSidebarRow
+      channel={{ id: "eng", name: "engineering", channelType: "stream" }}
+      icon={<svg />}
+      tile={<span data-testid="monogram">ENG</span>}
+      badge={<span data-testid="unread" />}
+      onSelect={onSelect}
+      onPrepare={() => {}}
+      onHideDm={() => {}}
+    />,
+  );
+  const tile = screen.getByRole("button", { name: "engineering" });
+  expect(tile).toHaveAttribute("data-variant", "avatar");
+  expect(tile).toContainElement(screen.getByTestId("monogram"));
+  // The unread mark sits in the button, like a row's, so unread scans that
+  // resolve a marker to its row find it in either display.
+  expect(tile).toContainElement(screen.getByTestId("unread"));
+  expect(
+    screen.queryByRole("button", { name: /^Remove / }),
+  ).not.toBeInTheDocument();
+  await userEvent.setup().click(tile);
+  expect(onSelect).toHaveBeenCalledWith("eng");
+});
 
 it("opens its conversation when a file drag rests on it, unless already open", () => {
   vi.useFakeTimers();
@@ -157,4 +190,96 @@ it("opens its conversation when a file drag rests on it, unless already open", (
   } finally {
     vi.useRealTimers();
   }
+});
+
+const channel = { id: "general", name: "general", channelType: "stream" };
+const connection = {
+  session: { sidebarPreferences: { setMute: async () => [] } },
+  status: "ready",
+  scope: "row-test",
+};
+const relay = {
+  snapshot: () => connection,
+  subscribe: () => () => {},
+} as unknown as RelayData;
+function RowButtonHarness({
+  eligible,
+  selected,
+  activate,
+}: {
+  /** A function is read whenever the row reads its buttons. */
+  eligible: boolean | (() => boolean);
+  selected: boolean;
+  activate: (trigger: HTMLElement | null) => void;
+}) {
+  return (
+    <ChannelNavigationProvider relay={relay}>
+      <LendRowButtons
+        channelId="general"
+        buttons={() =>
+          (typeof eligible === "function" ? eligible() : eligible)
+            ? [{ key: "panel", text: "Lead", label: "New Lead", activate }]
+            : []
+        }
+      />
+      <ChannelSidebarRow
+        channel={channel as ChannelSummary}
+        icon={<svg />}
+        selected={selected ? "general" : undefined}
+        onSelect={() => {}}
+        onPrepare={() => {}}
+      />
+    </ChannelNavigationProvider>
+  );
+}
+function LendRowButtons({
+  channelId,
+  buttons,
+}: {
+  channelId: string;
+  buttons: () => readonly ChannelRowButton[];
+}) {
+  const rowButtons = useChannelNavigation()?.rowButtons;
+  useLayoutEffect(
+    () => rowButtons?.publish({ channelId, buttons }),
+    [rowButtons, channelId, buttons],
+  );
+  return null;
+}
+
+it("lends the selected row its eligible channel menu buttons, which open their panel", async () => {
+  const activate = vi.fn();
+  const view = render(
+    <RowButtonHarness eligible selected={false} activate={activate} />,
+  );
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  view.rerender(
+    <RowButtonHarness eligible={false} selected activate={activate} />,
+  );
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  view.rerender(<RowButtonHarness eligible selected activate={activate} />);
+  const button = screen.getByRole("button", { name: "New Lead" });
+  expect(button).toHaveTextContent("Lead");
+  await userEvent.setup().click(button);
+  expect(activate).toHaveBeenCalledWith(button);
+});
+
+it("reads its row buttons' eligibility again when pointed at or focused", () => {
+  let eligible = false;
+  render(
+    <RowButtonHarness eligible={() => eligible} selected activate={() => {}} />,
+  );
+  const select = screen.getByRole("button", { name: "general" });
+  const row = select.closest("[data-channel-sidebar-row]") as HTMLElement;
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  eligible = true;
+  fireEvent.pointerEnter(row);
+  expect(screen.getByRole("button", { name: "New Lead" })).toBeInTheDocument();
+  eligible = false;
+  fireEvent.pointerLeave(row);
+  fireEvent.pointerEnter(row);
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  eligible = true;
+  act(() => select.focus());
+  expect(screen.getByRole("button", { name: "New Lead" })).toBeInTheDocument();
 });

@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostSavedBytes, PluginManifest, NamingPolicy, PagePreviewProps, PageSidebarProps, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, Seen, Notices } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -42,6 +42,8 @@ export const manifest: PluginManifest = {
     managedFiles: true,
     publicImages: true,
     publicPages: true,
+    webhookGateway: true,
+    deviceSettingWrites: true,
   },
 };
 const ExampleSidebar = ({ target, children }: PageSidebarProps) => {
@@ -50,11 +52,39 @@ const ExampleSidebar = ({ target, children }: PageSidebarProps) => {
 };
 const ExamplePreview = ({ close }: PagePreviewProps) =>
   createElement("button", { type: "button", onClick: close }, "Open");
-export const inject = ["agents", "decisions", "host", "identityNames", "pages", "relay"];
+export const inject = ["agents", "decisions", "host", "identityNames", "notifications", "pages", "relay"];
 export function apply(ctx: Context) {
+  const settings: DeviceSettings | undefined = ctx.reflect.get("deviceSettings");
+  const mode: SettingState | undefined = settings?.get("appearance.mode");
+  void mode?.schema.type;
+  const stopReload: (() => void) | undefined = ctx.shortcuts.onReload?.(async () => {});
+  stopReload?.();
+  // @ts-expect-error Reload observers receive no context or event payload.
+  ctx.shortcuts.onReload?.((event: KeyboardEvent) => {});
+  // @ts-expect-error Old hosts omit the observer API; feature-detect it.
+  ctx.shortcuts.onReload(() => {});
   const seen: Seen | undefined = ctx.reflect.get("seen");
   const key = "example.plugin/welcome";
   if (seen?.has(key) === false) seen.mark(key);
+  const independentWorkspaces: true | undefined =
+    ctx.soloNavigation?.independentWorkspaces;
+  if (ctx.soloNavigation) {
+    const nav = ctx.soloNavigation;
+    const useIndependent = nav.independentWorkspaces === true;
+    void (useIndependent ? nav.workspaces : nav.registerSource);
+  }
+  void independentWorkspaces;
+  const relaySession = ctx.relay.snapshot().session;
+  if (relaySession.supportsMigrationWrites === true) {
+    void relaySession.channelCreation.create({ name: "Imported", visibility: "private", migration: "example-import" });
+    void relaySession.memberAdditions.add("channel", "person", { migration: "example-import" });
+  }
+  if (relaySession.channelCreation.supportsSectionAndTemplate === true) {
+    const [first]: readonly Readonly<{ id: string; name: string }>[] = relaySession.channelCreation.templates();
+    const stopTemplates: () => void = relaySession.channelCreation.subscribeTemplates(() => {});
+    const names: ChannelCreationNames = { section: "Review", template: first?.id };
+    void relaySession.channelCreation.create({ name: "review", visibility: "open", ...names }).catch((error: { code?: ChannelCreationErrorCode }) => error.code === "section_not_found");
+  }
   const sharingPolicy: GeneralAccessPolicy = { subject: "record", allowPublic: false, visibilityDescription: () => "Record access changes." };
   const general: ChannelGeneralAccessProps = { capability: ctx.relay.snapshot().session.channelDetails, channelId: "record", policy: sharingPolicy };
   const picker: ChannelMembersDialogProps = { session: ctx.relay.snapshot().session, channelId: "record", trigger: { current: null }, close() {},
@@ -62,8 +92,21 @@ export function apply(ctx: Context) {
     memberActions: { canAdd: true, pending: false, async change(change: MemberChange, signal: AbortSignal) { void [change.expectedRole, signal.aborted]; } },
     accessSettings: createElement(ctx.conversation.ui.GeneralAccess, general), shareLink: "buzz://plugin?id=example.plugin" };
   createElement(ctx.conversation.ui.MembersDialog, picker);
+  // @ts-expect-error Older hosts lack this icon; callers must check it first.
+  createElement(ctx.conversation.ui.SubtaskIcon, { size: 13 });
+  const SubtaskIcon = ctx.conversation.ui.SubtaskIcon;
+  if (SubtaskIcon) {
+    createElement(SubtaskIcon, { size: 13, "aria-hidden": true });
+    // @ts-expect-error Older hosts may not support gutter contributions.
+    ctx.conversation.registerGutterMark({ id: "task", title: "Task", matches: () => true, badge: SubtaskIcon });
+    ctx.conversation.registerGutterMark?.({ id: "task", title: "Task", matches: () => true, badge: SubtaskIcon });
+  }
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
+  const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
+  ctx.conversation.registerDetailsPolicy(detailsPolicy);
+  const composerDefault: ComposerDefault = { id: "lead", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
+  ctx.conversation.registerComposerDefault(composerDefault);
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;
@@ -88,7 +131,28 @@ export function apply(ctx: Context) {
     void createElement(ui.Switch, { label: "Alerts", onCheckedChange: (checked: boolean) => void checked });
     // @ts-expect-error Internal and legacy variants are not part of the plugin contract.
     void createElement(ui.Button, { variant: "glass", children: "Glass" });
+    // @ts-expect-error Menu is missing on hosts from before it was added and must be checked.
+    void createElement(ui.Menu, { "aria-label": "More", items: [] });
+    if (ui.Menu)
+      void createElement(ui.Menu, { "aria-label": "More", align: "end",
+        items: [{ label: "Dismiss", tone: "destructive", onSelect: () => {} }] });
+    if (ui.Menu && ui.menuItemKinds === true)
+      void createElement(ui.Menu, { "aria-label": "View", items: [
+        { kind: "submenu", label: "Order", items: [{ kind: "radio", label: "Order", value: "plan",
+          onValueChange: (value: string) => void value, options: [{ value: "plan", label: "Plan order" }] }] },
+        { kind: "separator" },
+        { kind: "checkbox", label: "Show second line", checked: true, onCheckedChange: (checked: boolean) => void checked },
+        { kind: "note", text: "Applies to every task." },
+        // @ts-expect-error A checkbox reports its changes; it has no onSelect.
+        { kind: "checkbox", label: "Compact", checked: false, onSelect: () => {} },
+      ] });
   }
+  const dockBadge: NotificationDockBadge = {
+    id: "attention",
+    count: (allows) => allows({ version: 1, kind: "home" }) ? 3 : 0,
+    subscribe: () => () => {},
+  };
+  ctx.notifications.dockBadge(dockBadge);
   const unread: UnreadCapability = ctx.relay.snapshot().session.unread;
   const conversations: ReturnType<UnreadCapability["inbox"]> = unread.inbox();
   if (unread.markCapturedMessagesRead) {
@@ -189,8 +253,23 @@ export function apply(ctx: Context) {
       void [saved.path, saved.size, saved.sha256, saved.expiresAt, acknowledged];
     });
   });
+  void host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }).catch((error: WebhookGatewayError) => {
+    void [error.status, error.code];
+  });
+  void host.webhookGateway?.putIntegrationSecret("https://example.com", "id", { operation_id: "op", revision: 2, secret: "x" });
+  // @ts-expect-error The plugin never supplies a path or method.
+  host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }, "PUT /v1/x");
   // @ts-expect-error Byte GET has no caller headers.
   host.requestBytes?.({ ...bytes, headers: {} });
+  const postBytes: HostBytePostRequest = {
+    url: "https://api.example.com/ingest",
+    headers: { "Content-Type": "application/x-protobuf" },
+    timeoutMs: 10_000,
+  };
+  void host.postBytes?.(new Uint8Array([1, 2, 3]), postBytes).then((response: HostBytePostResponse) => {
+    const body: Uint8Array = response.body;
+    void [response.status, response.headers, body];
+  });
   // @ts-expect-error Release policy must be a boolean, not a callback.
   host.saveBytes?.(new Uint8Array([1]), { sha256: "0".repeat(64), releaseAfterSend: () => true });
   // @ts-expect-error Managed save has no caller account.
@@ -200,7 +279,21 @@ export function apply(ctx: Context) {
   ctx.pages.register({
     id: "main",
     title: "Example",
-    component: () => null,
+    component: ({ navigation }: { navigation?: PageNavigation }) => {
+      const handleReload: PageReloadHandler = () => true;
+      const stop = navigation?.onReload?.(handleReload);
+      stop?.();
+      navigation?.onReload?.(() => false);
+      if (navigation) {
+        // @ts-expect-error onReload is optional on older hosts and must be checked.
+        navigation.onReload(() => true);
+        // @ts-expect-error Page reload disposition must be synchronous.
+        navigation.onReload?.(async () => true);
+        // @ts-expect-error Page reload handlers must return a boolean disposition.
+        navigation.onReload?.(() => {});
+      }
+      return null;
+    },
     icon: "data:image/png;base64,iVBOR",
     primary: true,
     placement: "toolbar",
@@ -244,22 +337,55 @@ export function apply(ctx: Context) {
   void notices?.show({ description: "No title" });
   const sidebar: SidebarSections | undefined = ctx.reflect.get("sidebarSections");
   sidebar?.register(section);
+  const card: SidebarCardContribution = {
+    id: "chart", title: "Chart", icon: createElement("span"),
+    component: ({ Row, open, target }: SidebarCardBodyProps) =>
+      createElement("div", null, createElement(Row, { label: "Open", trailing: "2", destination: { version: 1, kind: "home" } }), target.kind === "home" ? null : createElement("button", { type: "button", onClick: () => open({ version: 1, kind: "home" }) })),
+  };
+  sidebar?.registerCard?.(card);
+  const soloNav: SoloNavigation | undefined = ctx.reflect.get("soloNavigation");
+  if (soloNav && sidebar?.soloRegionCards) {
+    const handle = soloNav.registerSource({
+      id: "board",
+      title: "Board",
+      icon: createElement("span"),
+      bind: () => {},
+      subscribe: () => () => {},
+      read: (binding: SoloRegionBinding) => ({ status: "ready", binding, revision: 1 }),
+      component: () => null,
+    });
+    const soloCard: SidebarCardContribution = {
+      id: "board",
+      title: "Board",
+      soloRegion: handle,
+    };
+    sidebar.registerCard?.(soloCard);
+    // @ts-expect-error A Solo region card cannot also set component.
+    sidebar.registerCard?.({ id: "bad-solo", title: "Bad", soloRegion: handle, component: () => null });
+  }
+  // @ts-expect-error A card's body is a component.
+  sidebar?.registerCard?.({ id: "bad", title: "Bad", icon: null });
   // @ts-expect-error Sidebar contribution versions are explicit.
   sidebar?.register({ ...section, version: 2 });
   // @ts-expect-error Row counts are numeric, not display text.
   const badCount: SidebarSectionContribution = { ...section, rows: { snapshot: () => [{ id: "bad", label: "Bad", count: "two" }], subscribe: () => () => {} } };
   void badCount;
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
+  const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
+  void supportsSortModifiers;
   const decoration: SidebarRowContribution = {
     version: 1, id: "details",
     render: (row, Default) => row.kind === "dm" ? createElement("div", { title: row.label }, Default) : Default,
     sortModes: [{ id: "reverse", label: "Reverse", compare: (a, b) => b.label.localeCompare(a.label) }],
+    sortModifiers: [{ id: "active", label: "Active first", defaultEnabled: false, compare: (a, b) => Number(b.selected) - Number(a.selected) }],
   };
   hostRows?.register(decoration);
   // @ts-expect-error Host row contribution versions are explicit.
   hostRows?.register({ ...decoration, version: 2 });
   // @ts-expect-error Render results must be elements or an intentional null.
   hostRows?.register({ version: 1, id: "invalid", render: () => "text" });
+  // @ts-expect-error Sort modifier defaults are booleans.
+  hostRows?.register({ version: 1, id: "bad-mod", sortModifiers: [{ id: "x", label: "X", defaultEnabled: "yes", compare: () => 0 }] });
   ctx.pages.register({
     id: "other",
     title: "Other",
@@ -310,11 +436,14 @@ import type { createServices } from "@buzz/author";
       join(dir, "document-consumer.ts"),
       `
 import type { ComponentProps } from "react";
-import type { Agents, Context, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit } from "@buzz/author";
+import type { Agents, Context, Delivery, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit } from "@buzz/author";
 export const inject = ["react", "agents", "conversation", "panels"];
 export function apply(ctx: Context) {
   const React = ctx.react;
   type TranscriptProps = ComponentProps<NonNullable<Agents["ui"]>["Transcript"]>;
+  type SaveButtonProps = ComponentProps<NonNullable<NonNullable<Agents["ui"]>["SaveButton"]>>;
+  type SubviewProps = ComponentProps<NonNullable<NonNullable<Agents["ui"]>["Subview"]>>;
+  type OpenTranscriptHook = NonNullable<NonNullable<Agents["ui"]>["useOpenTranscript"]>;
   type Agent = TranscriptProps["agent"];
   function Activity(agent: Agent) {
     const Transcript = ctx.agents.ui?.Transcript;
@@ -329,6 +458,12 @@ export function apply(ctx: Context) {
           outcome: "ended", partial: false,
           items: [
             { id: "m-1", at: 1_700_000_000_500, type: "message", text: "Done", posted: true, messageId: "b".repeat(64) },
+            {
+              id: "t-1", at: 1_700_000_000_600, type: "tool", toolCallId: "t-1",
+              title: "delegate", kind: "other", status: "completed",
+              input: "", output: "", diffs: [], paths: [], truncated: false,
+              childrenLabel: "Subagent activity", children: [],
+            },
           ],
         }],
       }),
@@ -340,9 +475,54 @@ export function apply(ctx: Context) {
     };
     return React.createElement(Transcript, props);
   }
-  void Activity;
+  function SaveControl() {
+    const SaveButton = ctx.agents.ui?.SaveButton;
+    if (!SaveButton) return null;
+    const props: SaveButtonProps = { form: "settings", saving: false, disabled: true, dirty: false };
+    return React.createElement(SaveButton, props);
+  }
+  function TranscriptSubview() {
+    const Subview = ctx.agents.ui?.Subview;
+    const useOpenTranscript: OpenTranscriptHook | undefined =
+      ctx.agents.ui?.useOpenTranscript;
+    if (!Subview || !useOpenTranscript) return null;
+    const { open, show, back } = useOpenTranscript(
+      { channelId: "chan-1", rootId: "root-1" },
+      (row: { key: string; title: string }) => row.title,
+      {
+        initial: { key: "k1", title: "general" },
+        searching: false,
+        opening: 1,
+        done() {},
+      },
+      () => {},
+    );
+    void show;
+    if (!open) return null;
+    const props: SubviewProps = {
+      title: open.title,
+      backLabel: "Back to activity",
+      onBack: back,
+      children: React.createElement("p", null, open.key),
+    };
+    return React.createElement(Subview, props);
+  }
+  async function HarnessCheck(delivery: Delivery) {
+    await ctx.agents.harness.systemPrompt(delivery, {
+      scope: "thread", cwd: "/repo", workspace: "/ws", instructions: "",
+    });
+  }
+  void [Activity, SaveControl, TranscriptSubview, HarnessCheck];
   // @ts-expect-error Agents.ui is optional on older hosts and must be checked.
   void ctx.agents.ui.Transcript;
+  if (ctx.agents.ui) {
+    // @ts-expect-error Agents.ui.SaveButton is optional on older hosts and must be checked.
+    React.createElement(ctx.agents.ui.SaveButton, { form: "settings", saving: false, disabled: false });
+    // @ts-expect-error Agents.ui.Subview is optional on older hosts and must be checked.
+    React.createElement(ctx.agents.ui.Subview, { title: "general", backLabel: "Back", onBack() {}, children: null });
+    // @ts-expect-error Agents.ui.useOpenTranscript is optional on older hosts and must be checked.
+    ctx.agents.ui.useOpenTranscript(undefined, () => "");
+  }
   const document: MarkdownProps = { content: "**Hello**", scale: "document", openLink: () => false };
   function Reader() {
     ctx.panels.useTabTitle?.("A page", React.createElement("span", null, "A"));
@@ -377,15 +557,42 @@ export function apply(ctx: Context) {
   const badScale: MarkdownProps = { content: "", scale: "custom" };
   // @ts-expect-error Tab content is required.
   const missing: PanelWorkspaceItem = { id: "page", label: "Page" };
-  void [bad, missing];
+  const picture: ImageViewerProps = { src: "https://example.test/a.png", name: "A", onClose: () => {} };
+  React.createElement(ctx.conversation.ui.ImageViewer, picture);
+  // @ts-expect-error The caller owns closing.
+  const unclosable: ImageViewerProps = { src: "https://example.test/a.png" };
+  void [bad, missing, unclosable];
 }
 `,
     );
     await writeFile(
       join(dir, "plugin-status-consumer.ts"),
       `
-import type { Context } from "@buzz/author";
+import type {
+  Context,
+  PluginInstallationArtifactHash,
+  PluginInstaller,
+} from "@buzz/author";
+type OptionalArtifactHash = {} extends Pick<
+  PluginInstaller,
+  "getInstallationArtifactHash"
+>
+  ? true
+  : false;
+const artifactHashRemainsOptional: OptionalArtifactHash = true;
+const availableHash: PluginInstallationArtifactHash = {
+  status: "available",
+  sha256: "a".repeat(64),
+};
+const absentHash: PluginInstallationArtifactHash = { status: "absent" };
+const unavailableHash: PluginInstallationArtifactHash = { status: "unavailable" };
 export function observePlugin(ctx: Context) {
+  const installer = ctx.reflect.get("pluginInstaller");
+  const hash = installer?.getInstallationArtifactHash?.("example.plugin");
+  if (hash?.status === "available") {
+    const sha256: string = hash.sha256;
+    void sha256;
+  }
   const owner = ctx.pluginOwner;
   if (!owner) return;
   const id: string = owner.id;
@@ -401,7 +608,15 @@ export function observePlugin(ctx: Context) {
     isActive: () => true,
     subscribe: () => () => {},
   };
-  void [active, settled, withoutReadiness];
+  void [
+    active,
+    settled,
+    withoutReadiness,
+    artifactHashRemainsOptional,
+    availableHash,
+    absentHash,
+    unavailableHash,
+  ];
   // @ts-expect-error A revision is a string, not a generation number.
   ctx.pluginStatus.isActive(id, 1);
   // @ts-expect-error Subscription requires a callback.

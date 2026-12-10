@@ -93,6 +93,7 @@ test("closing a heading's dialog with the mouse leaves its menu button visible",
 }) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
+  await page.locator('summary[aria-label="Work"]').hover();
   const more = page.getByRole("button", {
     name: "More actions for Work",
     exact: true,
@@ -106,6 +107,31 @@ test("closing a heading's dialog with the mouse leaves its menu button visible",
   // Focus returns to the menu button, so it has to stay visible.
   await expect(more).toBeFocused();
   await expect.poll(() => more.evaluate(unseen)).toBe("");
+});
+
+test("clicking a heading menu closed releases its trigger", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  const more = page.getByRole("button", {
+    name: "More actions for Work",
+    exact: true,
+  });
+  const menu = page.getByRole("menu", {
+    name: "More actions for Work",
+    exact: true,
+  });
+  await page.getByRole("button", { name: "Beta", exact: true }).hover();
+  await more.click();
+  await expect(menu).toBeVisible();
+  await more.click();
+  await expect(menu).toBeHidden();
+  await page.mouse.move(0, 0);
+  await expect.poll(() => more.evaluate(unseen)).not.toBe("");
+  await page.keyboard.press("Space");
+  await expect(menu).toBeHidden();
 });
 
 test.describe("passive channel removal", () => {
@@ -148,7 +174,13 @@ test.describe("passive channel removal", () => {
     },
   ])
     test(title, async ({ page, app }) => {
-      await page.setViewportSize({ width: 1100, height: 430 });
+      // Cards clip at seven rows, so the Solo chats no longer fill the list.
+      // Without the contributed Solo rows, a shorter window keeps the list
+      // scrolled far enough to move Work's heading out of view.
+      await page.setViewportSize({
+        width: 1100,
+        height: keepViewport ? 430 : 360,
+      });
       const fixture = soloRemoval
         ? "?solo-region-fixture&compose-workspaces"
         : "?solo-region-fixture";

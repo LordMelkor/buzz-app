@@ -10,7 +10,7 @@ import {
   setRememberAgentsPreference,
 } from "../features/messages/mention-preferences";
 import { ownerChoices } from "../features/agents/prompt-sections";
-import type { Agents } from "../features/agents/service";
+import type { Agents, RegisteredAgentType } from "../features/agents/service";
 import { localStore } from "../features/agents/store";
 import {
   bindKeepAwake,
@@ -73,24 +73,51 @@ it("offers keeping the Mac awake only where the app can, with a wait after agent
 
 it("shows the base instructions, kept in the agents' storage", async () => {
   const user = userEvent.setup();
-  const types: never[] = [];
+  const types = [
+    { key: "buzz.codex/codex", mayRestartForBaseInstructions: () => true },
+  ];
+  const listeners = new Set<() => void>();
+  let snapshot: {
+    status: string;
+    running: { key: string; type: string }[];
+  } = {
+    status: "loading",
+    running: [],
+  };
   const storage = localStore();
   render(
     <AgentSettings
       keepAwakeAvailable={false}
       agents={
         {
-          subscribe: () => () => {},
+          subscribe: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
           types: () => types,
+          snapshot: () => snapshot,
           storage,
         } as unknown as Agents
       }
     />,
     { wrapper: ToastProvider },
   );
-  await user.click(screen.getByRole("combobox", { name: "Progress" }));
-  await user.click(await screen.findByRole("option", { name: "Off" }));
-  await user.click(screen.getByRole("button", { name: "Save" }));
+  await user.click(screen.getByRole("button", { name: /^Show all \(\d+\)$/ }));
+  await user.click(screen.getByRole("button", { name: "Progress" }));
+  const warning = /Older Codex conversations on this device/;
+  expect(screen.queryByText(warning)).not.toBeInTheDocument();
+  act(() => {
+    snapshot = {
+      status: "ready",
+      running: [{ key: "agent", type: "buzz.codex/codex" }],
+    };
+    for (const listener of listeners) listener();
+  });
+  expect(screen.getByText(warning)).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Options for Progress" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Disable" }));
   await waitFor(() =>
     expect(ownerChoices(storage)).toEqual({ progress: { mode: "off" } }),
   );
@@ -238,4 +265,47 @@ it("does not prefill when storage cannot be read", () => {
     throw new Error("storage unavailable");
   });
   expect(rememberAgentsPreference()).toBe(false);
+});
+
+it("renders registered agent type behavior controls only while that type is registered", () => {
+  const listeners = new Set<() => void>();
+  let registered: readonly RegisteredAgentType[] = [
+    {
+      key: "example.harness/sample",
+      pluginId: "example.harness",
+      id: "sample",
+      title: "Sample",
+      Behavior: ({ active }: { active: boolean }) => (
+        <div data-testid="type-behavior" data-active={String(active)}>
+          Sample behavior
+        </div>
+      ),
+    } as unknown as RegisteredAgentType,
+  ];
+  const agents = {
+    storage: localStore(),
+    types: () => registered,
+    snapshot: () => ({ status: "ready", running: [] }),
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as Agents;
+  const view = render(<AgentSettings agents={agents} />, {
+    wrapper: ToastProvider,
+  });
+  expect(screen.getByTestId("type-behavior")).toHaveAttribute(
+    "data-active",
+    "true",
+  );
+  view.rerender(<AgentSettings agents={agents} active={false} />);
+  expect(screen.getByTestId("type-behavior")).toHaveAttribute(
+    "data-active",
+    "false",
+  );
+  act(() => {
+    registered = [];
+    for (const listener of listeners) listener();
+  });
+  expect(screen.queryByTestId("type-behavior")).not.toBeInTheDocument();
 });

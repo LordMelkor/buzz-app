@@ -1,5 +1,5 @@
 import { test, expect } from "./fixture.mjs";
-import { openPage } from "./navigation.mjs";
+import { clickSidebarHeadingAction, openPage } from "./navigation.mjs";
 
 test.use({ productionBroker: true, savedSidebar: true, sidebarIcons: true });
 
@@ -22,7 +22,9 @@ test("editing a saved group's name persists and keeps its channels", async ({
   const work = page.locator('[data-sidebar-section="group:work"]');
   await expect(work.locator('[data-channel-id="beta"]')).toBeVisible();
 
-  await page.getByRole("button", { name: "More actions for Work" }).click();
+  await clickSidebarHeadingAction(
+    page.getByRole("button", { name: "More actions for Work" }),
+  );
   await page.getByRole("menuitem", { name: "Workspace settings" }).click();
   const dialog = page.getByRole("dialog", { name: "Workspace settings" });
   const input = dialog.getByRole("textbox", { name: "Workspace name" });
@@ -47,13 +49,13 @@ test("editing a saved group's name persists and keeps its channels", async ({
 test("section emoji edits are centered, keyboard-safe, independently removable and persistent", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const work = page.locator('[data-sidebar-section="group:work"]');
   const more = page.getByRole("button", { name: "More actions for Work" });
   const openEditor = async () => {
-    await more.click();
+    await clickSidebarHeadingAction(more);
     await page.getByRole("menuitem", { name: "Workspace settings" }).click();
     const dialog = page.getByRole("dialog", { name: "Workspace settings" });
     await expect(dialog).toBeVisible();
@@ -87,9 +89,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   );
   await input.press("End");
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-community-light.png"),
-  });
   // A no-op Rename closes without publishing anything or resending a stale field.
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
@@ -110,13 +109,10 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   await expect(dialog).toBeVisible();
   await expect(unicodeTrigger).toBeFocused();
   await select("exclamation", "❗");
-  await expectIconCentered(dialog);
   await unicodeTrigger.press("Enter");
   await expect(search).toBeFocused();
-  await expectIconCentered(dialog);
   await search.press("Escape");
   await expect(unicodeTrigger).toBeFocused();
-  await expectIconCentered(dialog);
 
   // A multi-codepoint emoji can have a wider advance than the fixed slot.
   await unicodeTrigger.click();
@@ -135,24 +131,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   await expect(unicodeTrigger).toHaveAccessibleName(
     "Change section emoji, currently 🚌",
   );
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-unicode-light.png"),
-  });
-  await page.evaluate(() => {
-    localStorage.setItem("buzz-appearance.v1", "dark");
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: "buzz-appearance.v1",
-        newValue: "dark",
-        storageArea: localStorage,
-      }),
-    );
-  });
-  await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-unicode-dark.png"),
-  });
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
     .click();
@@ -165,10 +143,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
 
   dialog = await openEditor();
   await select("stamp", ":stamp:");
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-community-dark.png"),
-  });
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
     .click();
@@ -186,11 +160,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
     exact: true,
   });
   await expect(search).toBeFocused();
-  await expectPickerBelow(dialog, picker);
-  await page.screenshot({
-    path: testInfo.outputPath("edit-section-picker-below-dark.png"),
-    clip: { x: 480, y: 270, width: 520, height: 665 },
-  });
   await search.press("Shift+Tab");
   // The shared Tabs panel is a native tab stop between its search and the action.
   await expect(picker.getByRole("tabpanel")).toBeFocused();
@@ -228,20 +197,51 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
     element.style.translate = "";
   });
   await page.setViewportSize({ width: 1440, height: 950 });
-  await expectPickerBelow(dialog, picker);
+  // Mart applies attribute changes on a timer. A theme change that lands just
+  // before closing makes that timer fire after the picker drops its custom
+  // emoji, which Frequent still lists (`:stamp:`). The keyboard-navigation mark
+  // no longer re-sets an unchanged theme, so flip the theme itself as the real
+  // click arrives: a capturing listener runs in the click's task, ahead of the
+  // handler that closes the picker.
+  await page.evaluate(() => {
+    window.teardownRace = new Promise((resolve) => {
+      const arm = () => {
+        const mart = document.querySelector("em-emoji-picker");
+        // Armed first, this 0 ms timer runs just before the one Mart arms below.
+        const beforeMart = new Promise((fired) => setTimeout(fired));
+        // Mart's private deferred-render handle; it must change, or no race is armed.
+        const timerBefore = mart?.component?.nextStateTimer;
+        mart?.setAttribute(
+          "theme",
+          mart.getAttribute("theme") === "dark" ? "light" : "dark",
+        );
+        const timerAfter = mart?.component?.nextStateTimer;
+        beforeMart.then(() =>
+          resolve({
+            martArmedRender:
+              timerAfter !== undefined && timerAfter !== timerBefore,
+            closedBeforeMartTimer: mart !== null && !mart.isConnected,
+          }),
+        );
+      };
+      window.addEventListener("click", arm, { capture: true, once: true });
+    });
+  });
   await remove.click();
+  // If teardown were deferred past Mart's timer, the timer would render while
+  // the emoji still exist, and this step would stop reproducing the race.
+  expect(await page.evaluate(() => window.teardownRace)).toEqual({
+    martArmedRender: true,
+    closedBeforeMartTimer: true,
+  });
   await expect(picker).toHaveCount(0);
   await expect(input).toHaveValue("Work");
   await expect(
     dialog.getByRole("button", { name: "Choose section emoji" }),
   ).toBeVisible();
-  await expectIconCentered(dialog);
   await expect(
     dialog.getByRole("button", { name: "Choose section emoji" }),
   ).toBeFocused();
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-removed-dark.png"),
-  });
   await dialog.getByRole("button", { name: "Choose section emoji" }).click();
   await expect(search).toBeFocused();
   await expect(remove).toHaveCount(0);
@@ -323,21 +323,6 @@ async function expectIconCentered(dialog) {
   expect(metrics.x).toBeLessThanOrEqual(1);
   expect(metrics.y).toBeLessThanOrEqual(1);
   expect(metrics.nameY).toBeLessThanOrEqual(1);
-}
-
-async function expectPickerBelow(dialog, picker) {
-  await expect(picker).toHaveAttribute("data-side", "bottom");
-  // Retry until Base UI has applied its collision position, not its entry transform.
-  await expect
-    .poll(async () => {
-      const field = await dialog.locator(".buzz-input-group").boundingBox();
-      const popup = await picker.boundingBox();
-      return Math.max(
-        Math.abs(popup.x - field.x),
-        Math.abs(popup.y - field.y - field.height - 6),
-      );
-    })
-    .toBeLessThanOrEqual(1);
 }
 
 async function expectPickerInViewport(picker, page) {

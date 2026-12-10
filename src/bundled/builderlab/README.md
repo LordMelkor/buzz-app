@@ -245,6 +245,23 @@ agents are not migrated into this type.
   as sent. A list this client cannot read halts sync until the next sign-in,
   as does a 404 on any route (not yet deployed); a listed address the device
   could never save is dropped and counted, never a halt.
+- `connections/` lists the account's OAuth connections behind a Settings card.
+  Only an ended connection asks for action (Reconnect, and one alert per
+  account, kept across restarts once the host accepts it and dropped if the
+  account changes before it shows): the web connections page signs in again
+  only after an end, so an end within seven days is a note. It reads
+  `list-oauth-extensions` (`{}` → `{ extensions: [{ name,
+  expires_at_epoch_s?, previously_connected? }] }`, where
+  `previously_connected` marks one the service dropped) at sign-in, then on
+  its own when Settings opens, on window focus and hourly, at most every 30
+  seconds and backing off from 5 minutes after a failure. Try again and a
+  disconnect (`delete-oauth-extension`, `{ extension }`) read at once. After
+  Reconnect it checks at 3, 5, 10, 15 and then every 30 seconds for up to 3
+  minutes, while the window is visible, until that connection is connected;
+  a failed check there leaves the background backoff alone unless it is a
+  429. A 403 or 404 marks the routes unavailable for the account until the
+  next sign-in or Try again. Connecting happens on the account's web
+  connections page in the system browser.
 
 The plugin's server is the build's Builderlab: its first
 [sign-in server](../../../docs/configuration.md#federated-identity-build-input),
@@ -280,3 +297,20 @@ native `decide` posts to the identity origin's API with that
 session as `Authorization: Bearer`, as for the build's other Builderlab calls;
 the token never reaches the webview. A 401 there refuses only that call, and
 native asks the adapter once whether the session still stands.
+
+It offers Builderlab as a speech to text provider the same way, reading
+`capabilities.can_use_hosted_transcription`, but like remote agents it signs
+in at the server of the community in view, since the call bills that
+community: a Builderlab customer's community (`buzz.{name}.builderlab.xyz`)
+transcribes at `{name}.builderlab.xyz`, not the build's server. Native
+`speech_connect` routes the call by its community to that server's NIP-FI
+session, posts the host's WebRTC offer to `v3/builderlab/transcription/calls`
+with the community in `x-buzz-community`, and returns Builderlab's SDP answer.
+In live development the broker forwards it to `BUZZ_BUILDERLAB_URL` with its
+own sign-in, as it does decisions; it names no model, so Builderlab chooses one. Audio
+then goes peer to peer, and the host commits it at each pause and at the end so
+Builderlab can meter the transcribed seconds. Builderlab hangs a call up at its
+cap: 30 seconds unless the listen asks for longer with `maxSeconds`, sent as
+`max_seconds`, so a forgotten microphone cannot run long. Voice commands never
+ask. Builderlab may grant less than was asked (its ceiling is an hour), and the
+granted `max_seconds` reaches the listen's `onCallLimit`.

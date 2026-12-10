@@ -42,18 +42,33 @@
   display: none;
 }
 
-/* Menu activity reveals the overflow menu and swaps the source's Reveal content. */
+/* The source places the action and keeps its own Reveal content. */
 .menu [data-solo-row-action] {
   width: var(--session-action-size);
   height: var(--session-action-size);
   margin: 0;
+  pointer-events: auto;
 }
 .active {
   opacity: 0;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
+  .menu:has([data-solo-row-action]) .rest {
+    transition: opacity 0s var(--sidebar-action-hover-duration, 0s);
+  }
   .menu [data-solo-row-action] {
     opacity: 0;
+    pointer-events: none;
+  }
+  .menu [data-solo-row-action][aria-expanded="true"],
+  .menu:is(:hover, [data-context-menu-present], :has(:focus-visible))
+    [data-solo-row-action] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .menu:not([data-context-menu-present], :has(:focus-visible))
+    [data-solo-row-action]:not([aria-expanded="true"]) {
+    transition: opacity var(--sidebar-action-hover-timing, 0s);
   }
 }
 .menu:is(
@@ -64,9 +79,9 @@
 ) {
   .rest {
     opacity: 0;
+    transition: none;
   }
-  .active,
-  [data-solo-row-action] {
+  .active {
     opacity: 1;
   }
 }
@@ -121,8 +136,9 @@
   }
 
   .leading:has(> [data-solo-disclosure]:focus),
-  [class~="navigation-section-heading"]:is(:hover, :has(:focus-visible))
-    .leading:not(:has(> [data-solo-leading-action]:focus-visible)) {
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */
+  :global(.navigation-section-heading):is(:hover, :has(:focus-visible))
+  .leading:not(:has(> [data-solo-leading-action]:focus-visible)) {
     > [data-solo-leading-action] {
       opacity: 0;
     }

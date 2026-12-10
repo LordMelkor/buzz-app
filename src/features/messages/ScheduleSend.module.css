@@ -1,0 +1,121 @@
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.custom {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+}
+
+.groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.list > * + * {
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--border-standard);
+}
+
+/* Message and time, with its actions menu at the trailing edge. */
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
+  align-items: start;
+}
+
+.row > :not(.more) {
+  grid-column: 1;
+}
+
+/* Show full message keeps its own width. */
+.row > button {
+  justify-self: start;
+}
+
+.more {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.status {
+  margin: 0;
+}
+
+/* Separates passive draft tools from the schedule-send action. */
+.divider {
+  width: 1px;
+  height: 1.25rem;
+  flex-shrink: 0;
+  margin-inline: var(--space-half);
+  background: var(--border-standard);
+  opacity: 0.6;
+}
+
+/* One compact line above the composer when scheduled messages wait here. */
+.bar {
+  margin: 0 0 var(--space-1);
+  padding-inline: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+}
+
+.bar > svg {
+  flex: none;
+}
+
+.barText {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.preview {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Where a message goes: the channel's icon and name, opened like a sidebar row. */
+.place {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.place a {
+  color: inherit;
+  text-decoration: none;
+  padding: var(--space-half);
+  margin-inline: calc(-1 * var(--space-half));
+  border-radius: var(--radius-chip);
+}
+
+.place a:hover {
+  color: var(--text-standard);
+  background: var(--affordance-link-hover);
+}
