@@ -132,7 +132,7 @@ rust-ini = "=0.21.3"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
 futures-lite = "=2.7.0"
 gtk = "0.18"
-webkit2gtk = "=2.0.2"
+webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 user-idle = { version = "0.6", default-features = false }
