@@ -463,7 +463,7 @@ Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`
 
 ## Inline embeds on desktop
 
-macOS and Linux builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/`. The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows keeps its existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies) because WebView2 adds the app's initialization scripts to subframes. Keep the original destination available as a link on every platform.
+macOS and Linux builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/` ([source](https://github.com/block/buzz/blob/pages/embed/index.html)). The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows keeps its existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies) because WebView2 adds the app's initialization scripts to subframes. Keep the original destination available as a link on every platform.
 
 Set the outer `<iframe>`'s `sandbox` to `allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox`, its `allow` to `autoplay; encrypted-media; picture-in-picture; fullscreen`, and enable `allowfullscreen`. The relay applies the same `sandbox`, `allow`, and `allowfullscreen` attributes to the inner provider frame (no `allow-top-navigation` on either frame) and sets `referrerpolicy="strict-origin-when-cross-origin"`.
 
