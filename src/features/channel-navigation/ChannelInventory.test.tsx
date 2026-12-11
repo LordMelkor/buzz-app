@@ -5147,7 +5147,7 @@ it("adds a plugin's row menu items after Mute, with their icons, waiting while t
 });
 
 it.each(["row", "header"] as const)(
-  "omits a plugin menu item whose icon throws from the %s menu, keeping the sidebar and the other items",
+  "groups Mute and a plugin's notification items under Notifications in the %s menu, omitting an item whose icon throws and keeping the sidebar and the other items",
   async (menu) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const preferences = createSidebarPreferencesStore({
@@ -5158,7 +5158,7 @@ it.each(["row", "header"] as const)(
         muted: [],
       }),
       available: true,
-      writeMute: async () => [],
+      writeMute: async () => ["alpha"],
     });
     try {
       await preferences.queries.ensure();
@@ -5175,12 +5175,27 @@ it.each(["row", "header"] as const)(
               id: "broken",
               label: "Broken icon",
               icon: <BrokenRow />,
+              group: "notifications",
+              onSelect: () => {},
+            },
+            {
+              id: "all",
+              label: "Notify all",
+              icon: <svg />,
+              group: "notifications",
               onSelect: () => {},
             },
             {
               id: "healthy",
               label: "Healthy item",
               icon: <svg />,
+              onSelect: () => {},
+            },
+            {
+              id: "mentions",
+              label: "Notify mentions",
+              icon: <svg />,
+              group: "notifications",
               onSelect: () => {},
             },
           ],
@@ -5207,12 +5222,28 @@ it.each(["row", "header"] as const)(
       expect(
         await screen.findByRole("menuitem", { name: "Healthy item" }),
       ).toBeVisible();
-      expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
+      expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
+      await user.hover(screen.getByRole("menuitem", { name: "Notifications" }));
+      const notifications = await screen.findByRole("menu", {
+        name: "Notifications for alpha",
+      });
+      expect(
+        within(notifications)
+          .getAllByRole("menuitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Mute", "Notify all", "Notify mentions"]);
       expect(
         screen.queryByRole("menuitem", { name: "Broken icon" }),
       ).toBeNull();
-      await user.keyboard("{Escape}");
-      for (const name of ["alpha", "beta", "gamma"])
+      fireEvent.click(
+        within(notifications).getByRole("menuitem", { name: "Mute" }),
+      );
+      await waitFor(() =>
+        expect(preferences.queries.snapshot().data?.muted).toEqual(["alpha"]),
+      );
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(document.activeElement === row).toBe(menu === "row");
+      for (const name of [/^alpha/, "beta", "gamma"])
         expect(screen.getByRole("button", { name })).toBeInTheDocument();
       expect(screen.queryByRole("alert")).toBeNull();
     } finally {
