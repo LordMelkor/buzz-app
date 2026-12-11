@@ -1,8 +1,6 @@
-import { useSyncExternalStore } from "react";
 import type { ChannelMessage } from "../../features/relay/contracts";
 import type { Reminders } from "../../features/relay/reminders";
 import type { RelaySession } from "../../features/relay/session";
-import { messagePreview } from "../../features/notifications/content";
 import { AlarmIcon } from "../../shared/design-system/icons/index";
 import {
   MenuIcon,
@@ -13,73 +11,72 @@ import {
   MenuTrailing,
 } from "../../shared/design-system/ui/Menu";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
-import { TIME_PRESETS, nowSeconds, presetHint } from "./model";
+import {
+  TIME_PRESETS,
+  closedForMessage,
+  messageTarget,
+  nowSeconds,
+  presetHint,
+  savedForMessages,
+} from "./model";
+import { createFor, savingMessage } from "./saving";
 
-/** Messages with a save still in flight, per reminder store. The menu closes on
- * choice, so without this a reopened menu could save the same message twice.
- * Open menus subscribe, so the trigger comes back when a save settles. */
-type Saving = { ids: Set<string>; listeners: Set<() => void> };
-const saving = new WeakMap<Reminders, Saving>();
-const noSaving: Saving = { ids: new Set(), listeners: new Set() };
-function savingFor(reminders: Reminders | undefined) {
-  if (!reminders) return noSaving;
-  const entry = saving.get(reminders) ?? {
-    ids: new Set(),
-    listeners: new Set(),
-  };
-  saving.set(reminders, entry);
-  return entry;
-}
-function setSaving(entry: Saving, id: string, active: boolean) {
-  if (active) entry.ids.add(id);
-  else entry.ids.delete(id);
-  for (const listener of entry.listeners) listener();
+/** Gives the message's item the due time: one saved already, one done or
+ * dismissed before (reopened in one write), or one whose save is still
+ * landing. Otherwise saves a new item. Read at choice time, since the menu may
+ * have opened before a save landed. */
+async function remindAt(
+  reminders: Reminders,
+  message: ChannelMessage,
+  notBefore: number,
+  onSaved: ((id: string) => void) | undefined,
+) {
+  const state = reminders.snapshot();
+  const saved = savedForMessages(state).get(message.id);
+  const closed = closedForMessage(state, message.id);
+  const landing = savingMessage(reminders, message.id);
+  if (saved?.length)
+    await Promise.all(saved.map(({ id }) => reminders.snooze(id, notBefore)));
+  else if (closed) {
+    await reminders.snooze(closed.id, notBefore);
+    if (closed.label === undefined) onSaved?.(closed.id);
+  }
+  // The label that save asked for still lands on it.
+  else if (landing) await reminders.snooze(await landing, notBefore);
+  else {
+    const id = await createFor(reminders, message.id, () =>
+      reminders.create(messageTarget(message), notBefore),
+    );
+    onSaved?.(id);
+  }
 }
 
 /** "Remind me" for one message: a submenu of preset times, saved on choice. */
 export function RemindMenu({
   message,
   session,
+  onSaved,
 }: {
   message: ChannelMessage;
   session: RelaySession;
+  /** Runs after a save lands with no label, new or reopened, with its id. */
+  onSaved?: (id: string) => void;
 }) {
   const notify = useToastNotification();
   const reminders = session.reminders;
-  const entry = savingFor(reminders);
-  const pending = useSyncExternalStore(
-    (listener) => {
-      entry.listeners.add(listener);
-      return () => entry.listeners.delete(listener);
-    },
-    () => entry.ids.has(message.id),
-  );
   if (!reminders) return null;
   const now = nowSeconds();
   const remind = (at: number) => {
-    if (entry.ids.has(message.id)) return;
-    setSaving(entry, message.id, true);
     // The menu closes on choice, so a toast reports the outcome.
-    void reminders
-      .create(
-        {
-          eventId: message.id,
-          channelId: message.channelId,
-          preview: messagePreview(message.content),
-          authorPubkey: message.authorId,
-        },
-        at,
-      )
-      .then(
-        () =>
-          notify(`Reminder set for ${presetHint(at, nowSeconds())}`, "success"),
-        () => notify("The reminder could not be saved. Try again.", "error"),
-      )
-      .finally(() => setSaving(entry, message.id, false));
+    void remindAt(reminders, message, at, onSaved).then(
+      () =>
+        notify(`Reminder set for ${presetHint(at, nowSeconds())}`, "success"),
+      () => notify("The reminder could not be saved. Try again.", "error"),
+    );
   };
   return (
     <MenuSubmenu>
-      <MenuSubmenuTrigger disabled={pending}>
+      <MenuSubmenuTrigger>
         <MenuIcon>
           <AlarmIcon size={16} aria-hidden="true" />
         </MenuIcon>

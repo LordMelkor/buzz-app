@@ -298,6 +298,32 @@ it("accepts a boolean ownsSurface on a message renderer and rejects anything els
   );
 });
 
+it("rejects a message action whose pressed state is not a function", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = {
+        id: "save",
+        title: "Save",
+        matches: () => true,
+        component: Component,
+      };
+      for (const pressed of [true, "yes", {}, null])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            pressed,
+          } as never),
+        ).toThrow("matcher");
+      ctx.conversation.registerMessageAction({ ...base, pressed: () => false });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+});
+
 it("rejects a link renderer order that is neither a number nor a function", async () => {
   const h = harness({
     inject: ["conversation"],

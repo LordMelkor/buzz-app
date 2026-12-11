@@ -4421,6 +4421,79 @@ it.each(["menu", "toolbar", "coordination"] as const)(
   },
 );
 
+it("keeps a toggle action's one button pressed as its state flips, and checks it in the context menu", async () => {
+  let saved = false;
+  const listeners = new Set<() => void>();
+  const actions = [
+    {
+      id: "save",
+      title: "Save",
+      key: "test.plugin/save",
+      pluginId: "test.plugin",
+      revision: "one",
+      placement: "toolbar" as const,
+      matches: () => true,
+      pressed: () => saved,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+      component: ({ close }: { close(): void }) => {
+        useEffect(() => {
+          saved = !saved;
+          for (const listener of listeners) listener();
+          close();
+        }, [close]);
+        return null;
+      },
+    },
+  ];
+  const none: never[] = [];
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const channelList = { channels: [], status: "ready" };
+  const session = {
+    viewer: "viewer",
+    unread: {
+      subscribe: () => () => {},
+      subscribeSync: () => () => {},
+      snapshot: () => undefined,
+      following: () => false,
+    },
+    messages: { report: undefined },
+    channels: { subscribeList: () => () => {}, list: () => channelList },
+  } as unknown as RelaySession;
+  renderDom(
+    <MessageRow
+      row={row}
+      session={session}
+      profile={undefined}
+      media={() => undefined}
+      onOpenLink={() => false}
+      day={false}
+      retry={undefined}
+      extensions={{
+        tools: empty,
+        inline: empty,
+        actions: { snapshot: () => actions, subscribe: () => () => {} },
+      }}
+    />,
+  );
+  try {
+    const button = screen.getByRole("button", { name: "Save" });
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    button.focus();
+    await userEvent.setup().keyboard("{Enter}");
+    await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
+    expect(button).toHaveFocus();
+    fireEvent.contextMenu(screen.getByText("Root"));
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: "Save" }),
+    ).toBeChecked();
+  } finally {
+    cleanup();
+  }
+});
+
 it("lets a menu action in a list's shared menu open targets as its row", async () => {
   const actions = [
     {

@@ -153,6 +153,7 @@ import {
 } from "../../shared/design-system/icons";
 import { OpenPinnedMessagesContext, usePinnedMessages } from "./use-pins";
 import {
+  MenuCheckboxItem,
   MenuIcon,
   MenuItem,
   MenuSubmenu,
@@ -931,6 +932,14 @@ function MessageRowContent({
               />
             </TargetOpenerProvider>
           </ContributionBoundary>
+        ) : action.pressed ? (
+          <ToggleMenuItem
+            key={action.key}
+            action={action}
+            row={row}
+            session={session}
+            activate={activateAction}
+          />
         ) : (
           <MenuItem key={action.key} onClick={() => activateAction(action)}>
             {action.icon && (
@@ -1342,28 +1351,12 @@ function MessageRowContent({
           session={session}
           select={(action) => shownPlacement(action, rowOpener) === "toolbar"}
           render={(action) => (
-            <IconButton
+            <ToolbarAction
               key={contributionKey(action)}
-              hint="helpful"
-              title={action.title}
-              aria-label={action.title}
-              size="sm"
-              icon={
-                action.icon ? (
-                  <ContributionBoundary
-                    key={contributionKey(action)}
-                    fallback={null}
-                  >
-                    <action.icon />
-                  </ContributionBoundary>
-                ) : (
-                  <DotsThreeIcon />
-                )
-              }
-              onClick={(event) => {
-                event.currentTarget.focus({ preventScroll: true });
-                activateAction(action);
-              }}
+              action={action}
+              row={row}
+              session={session}
+              activate={activateAction}
             />
           )}
         />
@@ -1434,7 +1427,12 @@ function MessageRowContent({
             props={{
               message: row,
               session,
-              close: () => setOpenAction(undefined),
+              // A late close from an action the user has since replaced
+              // leaves the newer one open.
+              close: () =>
+                setOpenAction((current) =>
+                  current?.action === opened ? undefined : current,
+                ),
             }}
             registry={extensions.actions}
             entry={opened}
@@ -2942,6 +2940,82 @@ function useRowActions(
   return useSyncExternalStore(subscribe, read, read);
 }
 const noStop = () => {};
+/** A toggle action's on state, read again on the action's own notices.
+ * Undefined for an action that is not a toggle. */
+function usePressed(
+  action: MessageAction,
+  row: ChannelMessage,
+  session: RelaySession | undefined,
+) {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      try {
+        const stop = action.subscribe?.(listener);
+        return typeof stop === "function" ? stop : noStop;
+      } catch {
+        return noStop; // A broken optional action leaves the row usable.
+      }
+    },
+    [action],
+  );
+  const read = () => {
+    if (!action.pressed || !session) return undefined;
+    try {
+      return action.pressed(row, session) === true;
+    } catch {
+      return false;
+    }
+  };
+  return useSyncExternalStore(subscribe, read, read);
+}
+type ActionControlProps = {
+  action: RowAction;
+  row: ChannelMessage;
+  session: RelaySession | undefined;
+  activate(action: RowAction): boolean;
+};
+/** One button per action, so a toggle keeps focus as its state flips. */
+function ToolbarAction({ action, row, session, activate }: ActionControlProps) {
+  const pressed = usePressed(action, row, session);
+  return (
+    <IconButton
+      hint="helpful"
+      title={action.title}
+      aria-label={action.title}
+      aria-pressed={pressed}
+      size="sm"
+      icon={
+        action.icon ? (
+          <ContributionBoundary key={contributionKey(action)} fallback={null}>
+            <action.icon pressed={pressed} />
+          </ContributionBoundary>
+        ) : (
+          <DotsThreeIcon />
+        )
+      }
+      onClick={(event) => {
+        event.currentTarget.focus({ preventScroll: true });
+        activate(action);
+      }}
+    />
+  );
+}
+function ToggleMenuItem({
+  action,
+  row,
+  session,
+  activate,
+}: ActionControlProps) {
+  return (
+    <MenuCheckboxItem
+      checked={usePressed(action, row, session) === true}
+      closeOnClick
+      onCheckedChange={() => activate(action)}
+    >
+      {action.title}
+    </MenuCheckboxItem>
+  );
+}
 function RowActions({
   registry,
   row,

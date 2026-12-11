@@ -2,19 +2,23 @@ import { describe, expect, it, vi } from "vitest";
 import type { Reminder } from "../../features/relay/reminders";
 import {
   MAX_DELAY_MS,
+  closedForMessage,
+  completedItems,
   TIME_PRESETS,
   countDue,
   dueDateLabel,
   dueLabel,
   dueSince,
-  groupReminders,
   isDue,
   navigableTarget,
   nextDelay,
   nowSeconds,
-  pendingMessageIds,
+  savedForMessages,
   presetHint,
+  savedCounts,
+  savedGroups,
   shiftedFrom,
+  shortNote,
   todayDateString,
 } from "./model";
 
@@ -23,13 +27,16 @@ const reminder = ({
   notBefore,
   status = "pending",
   target,
+  label,
+  createdAt = 0,
 }: Partial<Reminder>): Reminder => ({
   id,
   eventId: `${id}-evt`,
-  createdAt: 0,
+  createdAt,
   status,
   ...(notBefore !== undefined ? { notBefore } : {}),
   ...(target ? { target } : {}),
+  ...(label ? { label } : {}),
 });
 const NOW = 1000;
 const target = (eventId = "e", channelId = "c") => ({
@@ -94,33 +101,87 @@ describe("due reminders", () => {
   });
 });
 
-describe("reminder grouping", () => {
-  it("buckets pending reminders, lists done newest first and hides cancelled", () => {
-    const groups = groupReminders(
-      [
-        reminder({ id: "later", notBefore: 3000 }),
-        reminder({ id: "zero", notBefore: 0 }),
-        reminder({ id: "overdue", notBefore: 500 }),
-        reminder({ id: "today", notBefore: 1500 }),
-        { ...reminder({ id: "done", status: "done" }), createdAt: 1 },
-        { ...reminder({ id: "done-later", status: "done" }), createdAt: 2 },
-        reminder({ id: "cancelled", notBefore: 1500, status: "cancelled" }),
-      ],
-      NOW,
-      2000,
-    );
-    expect(groups.map((g) => [g.label, g.reminders.map((r) => r.id)])).toEqual([
-      ["Overdue", ["zero", "overdue"]],
-      ["Today", ["today"]],
-      ["Upcoming", ["later"]],
-      ["Done", ["done-later", "done"]],
+describe("saved groups", () => {
+  const items = [
+    reminder({ id: "later", notBefore: 3000, label: "to-do" }),
+    reminder({ id: "zero", notBefore: 0, label: "keep" }),
+    reminder({ id: "overdue", notBefore: 500, label: "to-do" }),
+    reminder({ id: "undated-old", createdAt: 1, label: "keep" }),
+    reminder({ id: "undated-new", createdAt: 2 }),
+    reminder({ id: "custom", createdAt: 3, label: "travel" }),
+    reminder({ id: "done", status: "done", createdAt: 1, label: "to-do" }),
+    reminder({ id: "dismissed", status: "cancelled", createdAt: 2 }),
+  ];
+  const ids = (filter: string) =>
+    savedGroups(items, NOW, filter).map((g) => [
+      g.label,
+      g.reminders.map((r) => r.id),
     ]);
-    expect(
-      groupReminders([reminder({ notBefore: 3000 })], NOW, 2000).map(
-        (g) => g.label,
-      ),
-    ).toEqual(["Upcoming"]);
-    expect(groupReminders([], NOW, 2000)).toEqual([]);
+
+  it("puts due items first, then scheduled, then undated newest first", () => {
+    expect(ids("all")).toEqual([
+      ["Due now", ["zero", "overdue"]],
+      ["Later", ["later", "custom", "undated-new", "undated-old"]],
+    ]);
+  });
+
+  it("filters by label, leaving unlabeled and unknown labels under All only", () => {
+    expect(ids("to-do")).toEqual([
+      ["Due now", ["overdue"]],
+      ["Later", ["later"]],
+    ]);
+    expect(ids("keep")).toEqual([
+      ["Due now", ["zero"]],
+      ["Later", ["undated-old"]],
+    ]);
+    expect(savedCounts(items)).toEqual({
+      all: 6,
+      "to-do": 2,
+      "follow-up": 0,
+      keep: 2,
+      completed: 2,
+    });
+  });
+
+  it("lists done and dismissed items under Completed, newest first", () => {
+    expect(ids("completed")).toEqual([["Completed", ["dismissed", "done"]]]);
+    expect(savedGroups([], NOW, "all")).toEqual([]);
+  });
+
+  it("keeps one Completed entry per message, and none once it is saved again", () => {
+    const closes = [
+      reminder({
+        id: "old",
+        status: "done",
+        createdAt: 1,
+        target: target("m"),
+      }),
+      reminder({
+        id: "new",
+        status: "cancelled",
+        createdAt: 2,
+        target: target("m"),
+      }),
+      reminder({
+        id: "other",
+        status: "done",
+        createdAt: 3,
+        target: target("n"),
+      }),
+    ];
+    const state = {
+      status: "ready",
+      hydrated: true,
+      reminders: closes,
+    } as const;
+    expect(completedItems(closes).map((r) => r.id)).toEqual(["other", "new"]);
+    expect(closedForMessage(state, "m")?.id).toBe("new");
+    const reopened = [
+      ...closes,
+      reminder({ id: "again", createdAt: 4, target: target("n") }),
+    ];
+    expect(completedItems(reopened).map((r) => r.id)).toEqual(["new"]);
+    expect(savedCounts(reopened).completed).toBe(1);
   });
 });
 
@@ -136,25 +197,18 @@ describe("reminder targets", () => {
     ).toBeUndefined();
   });
 
-  it("marks a message only while its reminder is pending and dated, once per snapshot", () => {
+  it("marks a message only while it is saved and pending, once per snapshot", () => {
     const state = {
       status: "ready" as const,
       hydrated: true,
       reminders: [
-        reminder({ id: "a", target: target("m"), notBefore: NOW }),
-        // A newer client's undated saved item has no reminder to show.
-        reminder({ id: "u", target: target("u") }),
-        reminder({
-          id: "b",
-          target: target("d"),
-          status: "done",
-          notBefore: NOW,
-        }),
+        reminder({ id: "a", target: target("m") }),
+        reminder({ id: "b", target: target("d"), status: "done" }),
         reminder({ id: "c" }),
       ],
     };
-    expect([...pendingMessageIds(state)]).toEqual(["m"]);
-    expect(pendingMessageIds(state)).toBe(pendingMessageIds(state));
+    expect([...savedForMessages(state).keys()]).toEqual(["m"]);
+    expect(savedForMessages(state)).toBe(savedForMessages(state));
   });
 });
 
@@ -270,5 +324,16 @@ describe("dueLabel", () => {
     expect(presetHint(at(afterMidnight), at(late))).toBe(
       `${afterMidnight.toLocaleDateString([], { weekday: "short" })} ${time(afterMidnight)}`,
     );
+  });
+});
+
+describe("shortNote", () => {
+  it("keeps a note of up to 200 characters", () => {
+    expect(shortNote("x".repeat(200))).toBe("x".repeat(200));
+  });
+
+  it("cuts a longer note at 200 code points and adds an ellipsis", () => {
+    expect(shortNote(`${"x".repeat(199)} tail`)).toBe(`${"x".repeat(199)}…`);
+    expect(shortNote("👍".repeat(201))).toBe(`${"👍".repeat(200)}…`);
   });
 });
