@@ -1214,7 +1214,17 @@ export class AgentsService extends Service implements Agents {
       savedAttention: (key) => this.records[key]?.attention ?? EMPTY,
       member: (agent, event) => this.member(agent, event),
       reads: (agent, event) => this.reads(agent, event),
-      privateMentionsDue: (agent) => this.inbox(agent.key)?.due(),
+      // The inbox reads only while this copy runs the agent; a copy that
+      // does not would retry a read that always throws. It still keeps the
+      // stream's checkpoint, so a takeover catches up from it.
+      privateMentionsDue: (agent) => {
+        const due = this.inbox(agent.key)?.due();
+        return due === undefined
+          ? undefined
+          : due &&
+              runnersOf(this).runs(agent.key) &&
+              !!this.liveMember(agent.key);
+      },
       readPrivateMentions: (agent, filter, signal) => {
         const inbox = this.inbox(agent.key);
         if (!inbox) throw new Error("The agent has no reads of its own here");
