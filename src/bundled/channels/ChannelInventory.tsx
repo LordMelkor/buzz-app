@@ -1751,11 +1751,8 @@ export function ChannelInventory({
         item: (
           <MenuItem
             key="mute"
-            closeOnClick={false}
             disabled={surface?.pending ?? readWrite?.pending ?? false}
-            onClick={() =>
-              changeMute(channel.id, channel.name, !muted, surface)
-            }
+            onClick={() => mute.change(channel.id, channel.name, !muted)}
           >
             <MenuIcon>
               {muted ? <BellIcon size={14} /> : <BellSlashIcon size={14} />}
@@ -2191,22 +2188,6 @@ export function ChannelInventory({
       setRowFocus(channelId);
       closeRowMenu();
     });
-  const changeMute = (
-    channelId: string,
-    name: string,
-    muted: boolean,
-    surface?: ChannelMenuSurface,
-  ) => {
-    if (!mute) return;
-    mute.change(channelId, name, muted);
-    if (surface) {
-      surface.close();
-      surface.focus();
-    } else {
-      setRowFocus(channelId);
-      closeRowMenu();
-    }
-  };
   // Publish presentation callbacks, not a second mutation owner. Header renders
   // these elements under its own MenuRoot; a portal here would lose that context.
   const menuActions = handoff?.menuActions;
