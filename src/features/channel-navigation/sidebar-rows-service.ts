@@ -36,8 +36,15 @@ export type SidebarRowSortModifier = Readonly<{
    */
   compare: (a: SidebarRow, b: SidebarRow) => number;
 }>;
-/** A row menu item. `group: "notifications"` puts it beside Mute in one
- * Notifications submenu when that submenu would hold two or more items. */
+/**
+ * A row menu item. `group: "notifications"` asks to join Buzz's Mute:
+ * - the host picks the layout from a count only: Mute plus grouped items
+ *   totalling two or more share one Notifications submenu, fewer stay flat;
+ * - the submenu lists Mute, then grouped items by contribution key;
+ * - a contribution that throws adds no items, and an item that fails to draw
+ *   hides only itself, never Mute;
+ * - the field cannot move, hide or rename a host item.
+ */
 export type SidebarRowMenuItem = SidebarSectionAction &
   Readonly<{ group?: "notifications" }>;
 export type SidebarRowContribution = Readonly<{
@@ -60,6 +67,8 @@ export type SidebarRows = Readonly<{
   version: 1;
   /** Present and true on hosts that apply `sortModifiers` in the Sort menu. */
   readonly sortModifiers?: true;
+  /** Present and true on hosts that honor a row menu item's `group`. */
+  readonly menuGroups?: true;
   snapshot: () => readonly RegisteredSidebarRows[];
   subscribe: (listener: () => void) => () => void;
   settled?: () => boolean;
@@ -78,6 +87,7 @@ const idPattern = /^[a-z0-9][a-z0-9._-]*$/;
 export class SidebarRowsService extends Service implements SidebarRows {
   readonly version = 1 as const;
   readonly sortModifiers = true as const;
+  readonly menuGroups = true as const;
   private readonly contributions;
   private source: readonly RegisteredSidebarRows[] = [];
   private ordered: readonly RegisteredSidebarRows[] = [];

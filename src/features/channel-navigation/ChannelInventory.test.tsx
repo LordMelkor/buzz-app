@@ -5147,7 +5147,7 @@ it("adds a plugin's row menu items after Mute, with their icons, waiting while t
 });
 
 it.each(["row", "header"] as const)(
-  "groups Mute and a plugin's notification items under Notifications in the %s menu, omitting an item whose icon throws and keeping the sidebar and the other items",
+  "groups Mute and two plugins' notification items under Notifications in the %s menu, omitting an item whose icon throws and keeping the sidebar and the other items",
   async (menu) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const preferences = createSidebarPreferencesStore({
@@ -5167,39 +5167,47 @@ it.each(["row", "header"] as const)(
         "ready",
         undefined,
         undefined,
-        rowRegistry({
-          version: 1,
-          id: "icons",
-          menuItems: () => [
-            {
-              id: "broken",
-              label: "Broken icon",
-              icon: <BrokenRow />,
-              group: "notifications",
-              onSelect: () => {},
-            },
-            {
-              id: "all",
-              label: "Notify all",
-              icon: <svg />,
-              group: "notifications",
-              onSelect: () => {},
-            },
-            {
-              id: "healthy",
-              label: "Healthy item",
-              icon: <svg />,
-              onSelect: () => {},
-            },
-            {
-              id: "mentions",
-              label: "Notify mentions",
-              icon: <svg />,
-              group: "notifications",
-              onSelect: () => {},
-            },
-          ],
-        }),
+        rowRegistry(
+          {
+            version: 1,
+            id: "snooze",
+            menuItems: () => [
+              {
+                id: "broken",
+                label: "Broken icon",
+                icon: <BrokenRow />,
+                group: "notifications",
+                onSelect: () => {},
+              },
+              {
+                id: "healthy",
+                label: "Healthy item",
+                icon: <svg />,
+                onSelect: () => {},
+              },
+              {
+                id: "hour",
+                label: "Snooze for an hour",
+                icon: <svg />,
+                group: "notifications",
+                onSelect: () => {},
+              },
+            ],
+          },
+          {
+            version: 1,
+            id: "digest",
+            menuItems: () => [
+              {
+                id: "daily",
+                label: "Daily digest",
+                icon: <svg />,
+                group: "notifications",
+                onSelect: () => {},
+              },
+            ],
+          },
+        ),
       );
       render(
         h.view(
@@ -5231,7 +5239,7 @@ it.each(["row", "header"] as const)(
         within(notifications)
           .getAllByRole("menuitem")
           .map((item) => item.textContent),
-      ).toEqual(["Mute", "Notify all", "Notify mentions"]);
+      ).toEqual(["Mute", "Snooze for an hour", "Daily digest"]);
       expect(
         screen.queryByRole("menuitem", { name: "Broken icon" }),
       ).toBeNull();

@@ -782,6 +782,19 @@ instead of a separate Solo region section. The handle must belong to the same
 plugin, its card `title` must match the source's title so reveal and recovery
 name the same section, and `component`, `actions`, and `header` are omitted.
 
+## Sidebar row menu items
+
+`sidebarRows.register({ version: 1, id, menuItems })` adds items to a
+conversation's menu, in the sidebar row menu and the channel header `⋯` menu.
+Buzz asks `menuItems(row)` each time the menu renders and lists the items
+after Mute. Each item has `id`, `label`, `icon` and `onSelect`.
+
+An item may set `group: "notifications"`. When Mute and the grouped items
+total two or more, Buzz draws one Notifications submenu: Mute first, then the
+grouped items by contribution key. With fewer, every item stays flat. Hosts
+that do this set `sidebarRows.menuGroups === true`; older hosts ignore `group`
+and show the items flat, so you don't need to check it.
+
 ## Solo draft titles
 
 `SoloRegionSource.draftHeader(binding, input)` can label a native Solo draft.
