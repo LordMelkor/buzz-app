@@ -188,11 +188,17 @@ function MessageDestinationDraft({ companion }: Pick<PageProps, "companion">) {
   );
 }
 
-export const fixturePlugins: readonly BundledPlugin[] = [
-  {
+// A page that claims message links; with offerThreadOpens it is also offered
+// the threads the reader opens.
+function messageLinkFixture(
+  id: string,
+  name: string,
+  offerThreadOpens: boolean,
+): BundledPlugin {
+  return {
     manifest: {
-      id: "fixture.message-link",
-      name: "Message link fixture",
+      id,
+      name,
       apiVersion: 1,
     },
     enabledByDefault: false,
@@ -220,6 +226,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           route: {
             version: 1,
             validate: (params) => typeof params === "string",
+            ...(offerThreadOpens && { offerThreadOpens }),
             async resolveMessageLink(link, signal) {
               control.seen.push(link);
               control.signal = signal;
@@ -237,7 +244,16 @@ export const fixturePlugins: readonly BundledPlugin[] = [
         });
       },
     },
-  },
+  };
+}
+
+export const fixturePlugins: readonly BundledPlugin[] = [
+  messageLinkFixture("fixture.message-link", "Message link fixture", true),
+  messageLinkFixture(
+    "fixture.message-link-only",
+    "Message link only fixture",
+    false,
+  ),
   soloRegionFixture,
   newChatFixture,
   {

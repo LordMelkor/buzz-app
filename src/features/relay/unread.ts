@@ -1970,7 +1970,9 @@ export function createUnread({
               messageIds: freezeArray(entries.map((entry) => entry.event.id)),
               ...(representative.rootId
                 ? { rootId: representative.rootId }
-                : {}),
+                : representative.parentId
+                  ? { rootUnknown: true as const }
+                  : {}),
               ...(dm &&
               representative.rootId &&
               unread.every((entry) => entry.rootId === representative.rootId)

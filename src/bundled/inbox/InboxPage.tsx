@@ -20,6 +20,7 @@ import type {
 import type { Navigation } from "../../features/navigation/controller";
 import type { NavigationScope } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
+import type { ThreadClaims } from "../../features/pages/message-link";
 import { reactionRows } from "./reaction-rows";
 import { routeOf } from "./route";
 import {
@@ -136,6 +137,20 @@ const targetOf = (item: InboxItem) => ({
  * others open at their message. A DM row opens as its thread only when that
  * thread alone shows its unread messages; its read then stops before any
  * message outside the thread. */
+// A press on one of these, or one of these keys, chooses something else.
+const CHOICES =
+  'a[href], button, input, select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="tab"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]';
+const CHOICE_KEYS = new Set(["Enter", " ", "Escape", "ContextMenu"]);
+const MODIFIER_KEYS = new Set([
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "CapsLock",
+  "Fn",
+  "AltGraph",
+]);
+
 const tabTarget = (
   item: Pick<
     InboxItem,
@@ -197,10 +212,13 @@ export function InboxPage({
   navigator,
   tabs,
   navigation,
+  threads,
 }: {
   relay: RelayData;
   navigator: Navigation;
   navigation?: PageNavigation | undefined;
+  /** Offers a row's thread to pages before it opens in a tab here. */
+  threads?: ThreadClaims | undefined;
   /** The host tab workspace, `conversation.ui.Tabs`, while a plugin provides it. */
   tabs?: InboxPageTabs | undefined;
 }) {
@@ -222,6 +240,7 @@ export function InboxPage({
             navigator={navigator}
             tabs={tabs}
             navigation={navigation}
+            threads={threads}
           />
         ) : (
           <div data-buzz-ui="" className={styles.page}>
@@ -260,6 +279,7 @@ type InboxViewProps = {
   navigator: Navigation;
   tabs?: InboxPageTabs | undefined;
   navigation?: PageNavigation | undefined;
+  threads?: ThreadClaims | undefined;
 };
 
 const never = () => false;
@@ -294,6 +314,7 @@ function InboxList({
   scope,
   navigator,
   navigation,
+  threads,
   open: openTab,
   close: closeTab,
   isOpen,
@@ -411,6 +432,122 @@ function InboxList({
     return shown;
   };
   const showing = !!opened && isOpen(opened);
+  // A page may claim a row's thread, as it may a link to it, and then shows
+  // it in place of this tab. Only the latest choice, made on this visit, can:
+  // any later press or key, such as selecting another tab, cancels the offer.
+  const offering = useRef<AbortController>(undefined);
+  useEffect(() => () => offering.current?.abort(), []);
+  const offerThread = (
+    tab: PageTabTarget,
+    show: () => void,
+    rootUnknown?: boolean,
+  ) => {
+    offering.current?.abort();
+    offering.current = undefined;
+    // A reply whose root isn't known has no thread to offer.
+    if (
+      rootUnknown ||
+      !threads?.available() ||
+      !tab.threadId ||
+      !tab.messageId
+    ) {
+      show();
+      return;
+    }
+    const request = new AbortController();
+    const entry = navigator.snapshot().entry.id;
+    // The latest choice, on this visit: a newer one cancels `request`.
+    const current = () =>
+      !request.signal.aborted && navigator.snapshot().entry.id === entry;
+    // Only a live, confirmed channel's thread is offered, as a link's is;
+    // any other opens here at once.
+    const confirmed = () => {
+      const channel = session.channels.get?.(tab.channelId);
+      return (
+        !!channel &&
+        !channel.cached &&
+        !channel.pending &&
+        !channel.huddle &&
+        !channel.metadataPending
+      );
+    };
+    if (!confirmed()) {
+      show();
+      return;
+    }
+    offering.current = request;
+    const access = new AbortController();
+    // Once the person acts, no page takes the row. An act that chooses
+    // something else, such as another tab, drops the row's open too; any
+    // other opens the row at once.
+    const interrupt = new AbortController();
+    const live = () =>
+      current() &&
+      !access.signal.aborted &&
+      !interrupt.signal.aborted &&
+      confirmed();
+    const choose = () => request.abort();
+    const chosen = (event: Event) =>
+      event.target instanceof Element && !!event.target.closest(CHOICES);
+    // A secondary button opens a menu, as a context menu key does.
+    const press = (event: PointerEvent) => {
+      if (event.button !== 0 || chosen(event)) choose();
+      else interrupt.abort();
+    };
+    // Assistive technology can click a control without pressing it.
+    const click = (event: MouseEvent) => {
+      if (chosen(event)) choose();
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.repeat || MODIFIER_KEYS.has(event.key)) return;
+      if (
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        CHOICE_KEYS.has(event.key) ||
+        (event.shiftKey && event.key === "F10")
+      )
+        choose();
+      else interrupt.abort();
+    };
+    const stop = session.channels.subscribeList(() => {
+      if (!confirmed()) access.abort();
+    });
+    document.addEventListener("pointerdown", press, true);
+    document.addEventListener("click", click, true);
+    document.addEventListener("keydown", key, true);
+    // Desktop tab shortcuts and menu items switch tabs with no key event.
+    window.addEventListener("buzz:next-tab", choose);
+    window.addEventListener("buzz:previous-tab", choose);
+    const settle = () => {
+      stop();
+      document.removeEventListener("pointerdown", press, true);
+      document.removeEventListener("click", click, true);
+      document.removeEventListener("keydown", key, true);
+      window.removeEventListener("buzz:next-tab", choose);
+      window.removeEventListener("buzz:previous-tab", choose);
+      if (offering.current === request) offering.current = undefined;
+    };
+    const decline = () => {
+      settle();
+      if (current()) show();
+    };
+    void threads
+      .offer(
+        {
+          scope,
+          channelId: tab.channelId,
+          messageId: tab.messageId,
+          threadRootId: tab.threadId,
+        },
+        live,
+        AbortSignal.any([request.signal, access.signal, interrupt.signal]),
+      )
+      .then((claimed) => {
+        if (claimed) settle();
+        else decline();
+      }, decline);
+  };
   const [selectedTarget, setSelectedTarget] = useState(
     () => selections.get(session)?.target,
   );
@@ -1167,25 +1304,30 @@ function InboxList({
                             ),
                             messageId: item.message.id,
                           };
-                          const shown = openTab(target);
-                          setOpened(shown ? target : undefined);
-                          cancelRetry();
-                          setSelectedTarget({
-                            channelId: item.channelId,
-                            messageId: item.message.id,
-                            reaction: item.id,
-                          });
-                          if (!shown)
-                            void navigator.open({
-                              version: 1,
-                              kind: "conversation",
-                              scope,
+                          offerThread(target, () => {
+                            const shown = openTab(target);
+                            setOpened(shown ? target : undefined);
+                            cancelRetry();
+                            setSelectedTarget({
                               channelId: item.channelId,
                               messageId: item.message.id,
-                              ...(item.message.threadRootId
-                                ? { threadRootId: item.message.threadRootId }
-                                : {}),
+                              reaction: item.id,
                             });
+                            if (!shown)
+                              void navigator.open({
+                                version: 1,
+                                kind: "conversation",
+                                scope,
+                                channelId: item.channelId,
+                                messageId: item.message.id,
+                                ...(item.message.threadRootId
+                                  ? {
+                                      threadRootId: item.message.threadRootId,
+                                      messageLink: "thread",
+                                    }
+                                  : {}),
+                              });
+                          });
                         }}
                       />
                     </li>
@@ -1243,55 +1385,64 @@ function InboxList({
                           disabled={pending}
                           selected={selectedId === item.id}
                           onClick={() => {
+                            // A row is inert while its read state changes.
                             if (busy.current) return;
-                            // The selected row reveals its current message in
-                            // its captured tab, even after regrouping or
-                            // reading would open a whole conversation as a
-                            // thread. A captured thread follows the row,
-                            // which may now open whole.
-                            const reselect =
-                              selectedId === item.id &&
-                              opened &&
-                              !opened.threadId &&
-                              tabTarget(item, channel).threadId
-                                ? opened
-                                : undefined;
-                            if (
-                              reselect
-                                ? !openTab(reselect)
-                                : !openRow(
+                            offerThread(
+                              tabTarget(item, channel),
+                              () => {
+                                if (busy.current) return;
+                                // The selected row reveals its current message in
+                                // its captured tab, even after regrouping or
+                                // reading would open a whole conversation as a
+                                // thread. A captured thread follows the row,
+                                // which may now open whole.
+                                const reselect =
+                                  selectedId === item.id &&
+                                  opened &&
+                                  !opened.threadId &&
+                                  tabTarget(item, channel).threadId
+                                    ? opened
+                                    : undefined;
+                                if (
+                                  reselect
+                                    ? !openTab(reselect)
+                                    : !openRow(
+                                        item,
+                                        channel,
+                                        unread &&
+                                          activity !== "mentions" &&
+                                          (item.target.kind === "channel" ||
+                                            !muted.has(item.channelId)) &&
+                                          selectedId !== item.id,
+                                      )
+                                )
+                                  void navigator.open({
+                                    version: 1,
+                                    kind: "conversation",
+                                    scope,
+                                    channelId: item.channelId,
+                                    messageId: item.messageId,
+                                    ...(item.rootId && {
+                                      threadRootId: item.rootId,
+                                      messageLink: "thread",
+                                    }),
+                                  });
+                                // The selected row is the same visit, even when its
+                                // current representative changed after reading.
+                                if (selectedId === item.id) return;
+                                cancelRetry();
+                                setSelectedTarget(targetOf(item));
+                                if (unread && canRead)
+                                  mutate(
                                     item,
-                                    channel,
-                                    unread &&
-                                      activity !== "mentions" &&
-                                      (item.target.kind === "channel" ||
-                                        !muted.has(item.channelId)) &&
-                                      selectedId !== item.id,
-                                  )
-                            )
-                              void navigator.open({
-                                version: 1,
-                                kind: "conversation",
-                                scope,
-                                channelId: item.channelId,
-                                messageId: item.messageId,
-                                ...(item.rootId && {
-                                  threadRootId: item.rootId,
-                                }),
-                              });
-                            // The selected row is the same visit, even when its
-                            // current representative changed after reading.
-                            if (selectedId === item.id) return;
-                            cancelRetry();
-                            setSelectedTarget(targetOf(item));
-                            if (unread && canRead)
-                              mutate(
-                                item,
-                                false,
-                                undefined,
-                                undefined,
-                                tabTarget(item, channel).threadId,
-                              );
+                                    false,
+                                    undefined,
+                                    undefined,
+                                    tabTarget(item, channel).threadId,
+                                  );
+                              },
+                              item.rootUnknown,
+                            );
                           }}
                         />
                         {readable && (

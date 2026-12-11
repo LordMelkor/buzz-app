@@ -88,6 +88,7 @@ import { useTrailingSheet } from "./use-trailing-sheet";
 import { useMessageReveal } from "./use-message-reveal";
 import { useArrivalAnnouncement } from "./ArrivalAnnouncement";
 import { useMessageLinkOffer } from "./use-message-link-offer";
+import { checkingThreadRoot, verifiedThreadRoot } from "./thread-link-offer";
 import { glideTarget, useWheelSmoothing } from "./wheel-smoothing";
 import { useOpeningFocus, usePendingRequest } from "./use-pending-request";
 import {
@@ -1333,25 +1334,14 @@ function ThreadMessages({
   const rootTarget =
     navigation?.target.kind === "conversation" &&
     navigation.target.threadRootId === messageId;
-  const verifiedRoot = useCallback(() => {
-    const { rootVerified, root, target, targetStatus } = view.snapshot();
-    if (!rootVerified || !root || root.delivery || root.threadRootId)
-      return undefined;
-    if (root.id === messageId) return root.id;
-    if (
-      targetStatus === "ready" &&
-      target?.id === messageId &&
-      target.threadRootId === root.id &&
-      !target.delivery
-    )
-      return root.id;
-  }, [view, messageId]);
+  const verifiedRoot = useCallback(
+    () => verifiedThreadRoot(view.snapshot(), messageId),
+    [view, messageId],
+  );
   const offeringLink = useMessageLinkOffer(
     active ? (linkNavigation ?? navigation) : undefined,
     verifiedRoot,
-    (snapshot.status === "loading" && snapshot.targetStatus === "ready") ||
-      ((snapshot.status === "loading" || snapshot.resumed) &&
-        snapshot.root?.id === messageId),
+    checkingThreadRoot(snapshot, messageId),
   );
   useLayoutEffect(() => {
     if (
@@ -1634,6 +1624,10 @@ function ThreadMessages({
     focus:
       revealFocus !== false &&
       !replyTakesFocus &&
+      // A visit that leaves focus with its opener still reveals and marks.
+      !(
+        navigation?.focus === "preserve" && revealSignal === navigation.signal
+      ) &&
       !(
         navigation?.target.kind === "conversation" &&
         navigation.target.panel === "members"
