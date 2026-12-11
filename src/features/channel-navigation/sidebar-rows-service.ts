@@ -36,6 +36,10 @@ export type SidebarRowSortModifier = Readonly<{
    */
   compare: (a: SidebarRow, b: SidebarRow) => number;
 }>;
+/** A row menu item. `group: "notifications"` puts it beside Mute in one
+ * Notifications submenu when that submenu would hold two or more items. */
+export type SidebarRowMenuItem = SidebarSectionAction &
+  Readonly<{ group?: "notifications" }>;
 export type SidebarRowContribution = Readonly<{
   version: 1;
   id: string;
@@ -49,7 +53,7 @@ export type SidebarRowContribution = Readonly<{
   sortModifiers?: readonly SidebarRowSortModifier[];
   /** Items for a row's menu, after Mute, in the sidebar and the channel
    * header. Asked each time the menu renders. */
-  menuItems?: (row: SidebarRow) => readonly SidebarSectionAction[];
+  menuItems?: (row: SidebarRow) => readonly SidebarRowMenuItem[];
 }>;
 export type RegisteredSidebarRows = Contribution<SidebarRowContribution>;
 export type SidebarRows = Readonly<{
@@ -227,6 +231,22 @@ export function sidebarRowMenuItems(
       return [];
     }
   });
+}
+
+/** Splits a row's valid menu items into a Notifications submenu, which
+ * holds Mute first, and flat items; with fewer than two notification items
+ * every item stays flat in contribution order. */
+export function sidebarRowMenuLayout<T extends Readonly<{ group?: unknown }>>(
+  items: readonly T[],
+  mute: boolean,
+) {
+  const notifications = items.filter((item) => item.group === "notifications");
+  return notifications.length + (mute ? 1 : 0) < 2
+    ? { notifications: undefined, flat: items }
+    : {
+        notifications,
+        flat: items.filter((item) => item.group !== "notifications"),
+      };
 }
 
 export function sidebarRowSortModes(entries: readonly RegisteredSidebarRows[]) {

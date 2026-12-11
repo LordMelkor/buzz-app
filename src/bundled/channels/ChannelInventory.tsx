@@ -81,6 +81,7 @@ import {
   pluginRowSectionKey,
   sidebarRow,
   sidebarRowMenuItems,
+  sidebarRowMenuLayout,
   sidebarRowSortModifiers,
   sidebarRowSortModes,
   sortSidebarRows,
@@ -1738,12 +1739,12 @@ export function ChannelInventory({
     const muteable =
       queries.sidebarPreferences.muteWritable && !!preferences.data;
     const readable = queries.unread.sync().capability === "frontier-sync";
-    if (muteable && mute) {
-      const intent = mute.intents.get(channel.id);
-      const muted = intent?.pending
-        ? intent.muted
-        : (preferences.data?.muted.includes(channel.id) ?? false);
-      actions.push(
+    const intent = mute?.intents.get(channel.id);
+    const muted = intent?.pending
+      ? intent.muted
+      : (preferences.data?.muted.includes(channel.id) ?? false);
+    const muteItem =
+      muteable && mute ? (
         <MenuItem
           key="mute"
           closeOnClick={false}
@@ -1754,42 +1755,69 @@ export function ChannelInventory({
             {muted ? <BellIcon size={14} /> : <BellSlashIcon size={14} />}
           </MenuIcon>
           {muted ? "Unmute" : "Mute"}
-        </MenuItem>,
-      );
-    }
-    for (const item of sidebarRowMenuItems(
-      rowContributions,
-      sidebarRow(
-        channel,
-        pluginRowSectionKey(channel, sectionKey),
-        rowUnread.get(channel.id) ??
-          queries.unread.snapshot({ kind: "channel", channelId: channel.id }),
-        channel.id === shownSelected,
+        </MenuItem>
+      ) : undefined;
+    const menuLayout = sidebarRowMenuLayout(
+      sidebarRowMenuItems(
+        rowContributions,
+        sidebarRow(
+          channel,
+          pluginRowSectionKey(channel, sectionKey),
+          rowUnread.get(channel.id) ??
+            queries.unread.snapshot({ kind: "channel", channelId: channel.id }),
+          channel.id === shownSelected,
+        ),
       ),
-    ))
-      actions.push(
-        <ContributionBoundary
-          key={item.key}
-          fallback={null}
-          resetIdentity={rowContributions}
+      !!muteItem,
+    );
+    const rowMenuItem = (
+      item: ReturnType<typeof sidebarRowMenuItems>[number],
+    ) => (
+      <ContributionBoundary
+        key={item.key}
+        fallback={null}
+        resetIdentity={rowContributions}
+      >
+        <MenuItem
+          disabled={surface?.pending ?? readWrite?.pending ?? false}
+          onClick={() => {
+            try {
+              void Promise.resolve(item.onSelect()).catch((error) =>
+                console.error(`Row menu item failed: ${item.key}`, error),
+              );
+            } catch (error) {
+              console.error(`Row menu item failed: ${item.key}`, error);
+            }
+          }}
         >
-          <MenuItem
-            disabled={surface?.pending ?? readWrite?.pending ?? false}
-            onClick={() => {
-              try {
-                void Promise.resolve(item.onSelect()).catch((error) =>
-                  console.error(`Row menu item failed: ${item.key}`, error),
-                );
-              } catch (error) {
-                console.error(`Row menu item failed: ${item.key}`, error);
-              }
-            }}
+          <MenuIcon>{item.icon}</MenuIcon>
+          {item.label}
+        </MenuItem>
+      </ContributionBoundary>
+    );
+    if (menuLayout.notifications)
+      actions.push(
+        <MenuSubmenu key="notifications">
+          <MenuSubmenuTrigger>
+            <MenuIcon>
+              <BellIcon size={14} />
+            </MenuIcon>
+            Notifications
+          </MenuSubmenuTrigger>
+          <MenuSubmenuPopup
+            aria-label={`Notifications for ${channel.name}`}
+            finalFocus={false}
           >
-            <MenuIcon>{item.icon}</MenuIcon>
-            {item.label}
-          </MenuItem>
-        </ContributionBoundary>,
+            <MenuGroup>
+              <MenuGroupLabel>Notifications</MenuGroupLabel>
+            </MenuGroup>
+            {muteItem}
+            {menuLayout.notifications.map(rowMenuItem)}
+          </MenuSubmenuPopup>
+        </MenuSubmenu>,
       );
+    else if (muteItem) actions.push(muteItem);
+    actions.push(...menuLayout.flat.map(rowMenuItem));
     if (readable)
       actions.push(
         <ChannelReadMenuItem

@@ -7,6 +7,7 @@ import type {
 import {
   applySidebarRowSortModifiers,
   sidebarRow,
+  sidebarRowMenuLayout,
   sidebarRowSortModifiers,
   SidebarRowsService,
 } from "./sidebar-rows-service";
@@ -258,3 +259,29 @@ it("exposes sortModifiers capability and applies stacked modifiers stably while 
     await root.fiber.dispose();
   }
 });
+
+it.each([
+  { mute: false, groups: ["notifications"], submenu: undefined, flat: ["0"] },
+  {
+    mute: true,
+    groups: [undefined, "other"],
+    submenu: undefined,
+    flat: ["0", "1"],
+  },
+  {
+    mute: true,
+    groups: [undefined, "notifications"],
+    submenu: ["1"],
+    flat: ["0"],
+  },
+])(
+  "puts notification items in a submenu only when it holds two or more with Mute (mute: $mute, groups: $groups)",
+  ({ mute, groups, submenu, flat }) => {
+    const layout = sidebarRowMenuLayout(
+      groups.map((group, index) => ({ id: `${index}`, group })),
+      mute,
+    );
+    expect(layout.notifications?.map((item) => item.id)).toEqual(submenu);
+    expect(layout.flat.map((item) => item.id)).toEqual(flat);
+  },
+);
