@@ -78,6 +78,10 @@ fn open_in_browser(app: &tauri::AppHandle<tauri::Wry>, url: &str) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavigationTarget {
     Page,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", test)),
+        allow(dead_code)
+    )]
     Subframe,
 }
 
