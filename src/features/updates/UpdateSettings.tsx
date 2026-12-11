@@ -36,6 +36,11 @@ export function UpdateSettings({
     updates.channelSnapshot,
     updates.channelSnapshot,
   );
+  const refresh = useSyncExternalStore(
+    updates.subscribe,
+    updates.refreshSnapshot,
+    updates.refreshSnapshot,
+  );
   const selected = channel.channels.find(
     (option) => option.id === channel.selected,
   );
@@ -160,21 +165,51 @@ export function UpdateSettings({
               ) : (
                 messages[status.state]
               )}
+              {status.state === "ready" && refresh && (
+                <>
+                  {" "}
+                  {refresh.state === "error" ? (
+                    <span className="error">
+                      Update check failed: {refresh.message}
+                    </span>
+                  ) : (
+                    {
+                      checking: "Checking for a newer update…",
+                      downloading: `Downloading ${refresh.state === "downloading" ? refresh.version : ""}…`,
+                      newest: "It's the newest release.",
+                    }[refresh.state]
+                  )}
+                </>
+              )}
             </span>
           }
           action={
-            <Button
-              type="button"
-              loading={pending}
-              disabled={channel.channels.length > 0 && !channel.selected}
-              onClick={() =>
-                void (status.state === "ready"
-                  ? updates.installAndRelaunch(status)
-                  : updates.checkForUpdate())
-              }
-            >
-              {label}
-            </Button>
+            <>
+              <Button
+                type="button"
+                loading={pending}
+                disabled={channel.channels.length > 0 && !channel.selected}
+                onClick={() =>
+                  void (status.state === "ready"
+                    ? updates.installAndRelaunch(status)
+                    : updates.checkForUpdate())
+                }
+              >
+                {label}
+              </Button>
+              {status.state === "ready" && (
+                <Button
+                  type="button"
+                  loading={
+                    refresh?.state === "checking" ||
+                    refresh?.state === "downloading"
+                  }
+                  onClick={() => void updates.checkForUpdate()}
+                >
+                  Check for updates
+                </Button>
+              )}
+            </>
           }
         />
       </div>
