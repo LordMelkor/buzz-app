@@ -100,6 +100,7 @@ export type {
   PluginSwitchProps,
   PluginTab,
   PluginTabsProps,
+  PluginToastOptions,
   PluginTooltipProps,
   PluginUi,
   PluginUserStatusProps,
@@ -354,6 +355,8 @@ export type {
   SoloCardProps,
   SoloDisclosureProps,
   SoloDraftStart,
+  SoloWorkspaceCreateAction,
+  SoloWorkspaceCreatePlace,
 } from "../features/channel-navigation/solo-navigation-contract";
 
 export type {

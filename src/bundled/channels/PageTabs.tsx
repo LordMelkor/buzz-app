@@ -510,6 +510,7 @@ export function PageTabs({
       session={session}
       scope={scope}
       navigation={host.navigation}
+      extensions={extensions}
       renderDialogs
     >
       <LinkThreadTabContext value={secondary.openLinkedThread}>

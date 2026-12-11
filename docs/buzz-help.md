@@ -226,7 +226,10 @@ if that desktop app is up and running.
   written as `<https://…>`, or `[label](<https://…>)`, gets no preview. **Link
   previews** draws a card for each linked web page, not links straight to files; your Buzz reads the
   page, so the site sees your IP. A message previews its first five such
-  links; the rest stay plain links.
+  links; the rest stay plain links. A message's images and videos come first,
+  in one or two rows at a fixed height, with a "+N" on the last one for any
+  that don't fit; a video there plays where it is. Its files and voice notes
+  follow in one row, and its link cards come last in that row.
   A page with no description or image, such as a sign-in wall, gets a card
   only when no other link in the message has a fuller one.
   Turn it off in **Settings → Plugins**. A preview plugin can offer a × that
@@ -234,7 +237,8 @@ if that desktop app is up and running.
   Buzz puts that link's address in `<…>`, keeping any label, and the message
   isn't marked edited.
   Previews that support drafts appear above the message box once you pause
-  typing; their × sends the link as `<…>`.
+  typing, in one row with the draft's attachments, links first; their × sends
+  the link as `<…>`.
 - **Thread titles.** In a channel’s **…** menu, choose **Compact rows** (the
   default) or **Gutter marks** for title-only thread roots. This choice is
   local to your device and channel. Hover a mark to preview its title rows.
@@ -264,12 +268,18 @@ if that desktop app is up and running.
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
-- **Schedule send.** Where the community supports it, the schedule-send button
-  beside the formatting button posts the message later, even if your devices are
-  off then. When that conversation has scheduled messages, a line above the
-  message box shows the count and next send time with **View** to edit,
-  reschedule, send now or cancel them, and shows ones that didn't send.
-  **Scheduled** in the sidebar lists them from every conversation.
+- **Schedule send.** Where the community supports it, the clock button beside
+  the formatting button posts the message later, even if your devices are off
+  then. It suggests in an hour, this time tomorrow or this time next week, or
+  **Pick date & time…** for any other. When a conversation has scheduled
+  messages, a line above the message box shows how many and when the next
+  sends; click it to see them over the message box, and click one to edit it.
+  While you edit one, click its time above the message box to change it.
+  Each has a send now button, and its **⋯** menu changes the time, copies or
+  cancels it (with **Undo**). Ones that didn't send come first, with why;
+  **Dismiss** in their menu clears one from the list on this device.
+  **Scheduled** in the sidebar lists them from every conversation: click one
+  to open its conversation. Its count is how many didn't send.
 - **Drafts.** Every message box open on a conversation shares its draft. A box
   you aren't working in follows a draft edited, sent or cleared elsewhere. If
   that could lose your work, **This draft changed elsewhere** offers **Keep my

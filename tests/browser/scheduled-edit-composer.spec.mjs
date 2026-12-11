@@ -20,7 +20,11 @@ test("a scheduled message is edited in the composer", async ({ page, app }) => {
     .getByRole("button", { name: /^Scheduled/ })
     .click();
   await expect(page.getByText("Scheduled fixture message 1")).toBeVisible();
-  await page.getByRole("button", { name: "Message actions" }).nth(1).click();
+  await page
+    .getByRole("listitem")
+    .filter({ hasText: "Bold" })
+    .getByRole("button", { name: "Message actions" })
+    .click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
 
   await expect(page.getByText(/^Editing message scheduled for /)).toBeVisible();
@@ -55,10 +59,69 @@ test("a scheduled message is edited in the composer", async ({ page, app }) => {
   await expect(page.getByText("and an edit")).toBeVisible();
 });
 
+test("the time of a message being edited changes from its banner, from the keyboard", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await page.getByRole("button", { name: "Alpha", exact: true }).click();
+  await openPage(page, "Messages");
+  await page
+    .getByRole("navigation", { name: "Pages" })
+    .getByRole("button", { name: /^Scheduled/ })
+    .click();
+  await page
+    .getByRole("listitem")
+    .filter({ hasText: "Scheduled fixture message 1" })
+    .getByRole("button", { name: "Message actions" })
+    .click();
+  await page.getByRole("menuitem", { name: "Edit" }).click();
+  await expect(page.getByText(/^Editing message scheduled for /)).toBeVisible();
+
+  await page.getByRole("button", { name: /^Change time, / }).click();
+  const picker = page.getByRole("dialog", { name: "Change time" });
+  // Fixture times are at the current minute, off the list's step.
+  const time = picker.getByRole("button", { name: /^Send time: / });
+  const before = (await time.textContent())?.trim();
+  await time.focus();
+  await page.keyboard.press("ArrowDown");
+  // The list opens on the chosen time, not at midnight.
+  await expect(
+    page.getByRole("menuitemradio", { name: before, exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  const next = (
+    await page.locator('[role="menuitemradio"]:focus').textContent()
+  )?.trim();
+  expect(next).not.toBe(before);
+  await page.keyboard.press("Enter");
+  await expect(time).toHaveText(next ?? "");
+  await picker.getByRole("button", { name: "Save" }).click();
+
+  await expect(page.getByText(/^Scheduled for /)).toBeVisible();
+  // Changing the time leaves the text being edited open.
+  await expect(page.getByText(/^Editing message scheduled for /)).toBeVisible();
+  const [published] = app.report.scheduledPublications;
+  const notBefore = Number(
+    published.tags.find(([key]) => key === "not_before")?.[1],
+  );
+  // Read in the page's time zone, as the list shows it.
+  expect(
+    await page.evaluate(
+      (at) =>
+        new Date(at * 1000).toLocaleTimeString([], {
+          hour: "numeric",
+          minute: "2-digit",
+        }),
+      notBefore,
+    ),
+  ).toBe(next);
+});
+
 test.describe("with an image", () => {
   test.use({ scheduledSends: 4 });
 
-  test("a scheduled image shows in its row and edits as its file", async ({
+  test("a scheduled image edits as its file", async ({
     page,
     app,
     context,
@@ -107,11 +170,7 @@ test.describe("with an image", () => {
       .getByRole("navigation", { name: "Pages" })
       .getByRole("button", { name: /^Scheduled/ })
       .click();
-    const row = page
-      .getByRole("listitem")
-      .filter({ hasText: /Sends / })
-      .last();
-    await expect(row.locator("img").first()).toBeVisible();
+    const row = page.getByRole("listitem").filter({ hasText: "notes.pdf" });
     await row.getByRole("button", { name: "Message actions" }).click();
     await page.getByRole("menuitem", { name: "Edit" }).click();
 

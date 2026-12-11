@@ -957,15 +957,46 @@ function ThreadMessages({
       snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
     [snapshot.root, snapshot.replies],
   );
-  // Remembered agents follow the viewer's latest message here, not the root.
-  // Undefined until the first page lands: the seeded root is not yet the thread.
-  const threadSeed = useMemo(
-    () =>
-      snapshot.status === "ready"
-        ? rows.filter((row) => row.authorId === session.viewer).at(-1)
-        : undefined,
-    [snapshot.status, rows, session.viewer],
+  const agentChoices = useSyncExternalStore(
+    session.agentChoices.subscribe,
+    session.agentChoices.snapshot,
+    session.agentChoices.snapshot,
   );
+  // Remembered agents follow the viewer's latest message here, not the root.
+  // Before the viewer writes, a thread that only one of their own agents has
+  // written in is addressed to that agent; any other author ends that. Rows
+  // resumed from a closed view, or missing older pages, may not be the whole
+  // thread, so they never seed it. Keyed by the root, so the agent's next
+  // reply doesn't bring back a tag the viewer removed. Undefined until the
+  // first page lands: the seeded root is not yet the thread.
+  const threadSeed = useMemo(() => {
+    if (snapshot.status !== "ready") return undefined;
+    const own = rows.filter((row) => row.authorId === session.viewer).at(-1);
+    const root = snapshot.root;
+    if (
+      own ||
+      !root ||
+      snapshot.canLoadMore ||
+      snapshot.limited ||
+      snapshot.resumed
+    )
+      return own;
+    return rows.every((row) => row.authorId === root.authorId) &&
+      agentChoices.identities.some(
+        (choice) => choice.pubkey === root.authorId && !choice.deleting,
+      )
+      ? { id: root.id, mentions: [root.authorId] }
+      : undefined;
+  }, [
+    snapshot.status,
+    snapshot.root,
+    snapshot.canLoadMore,
+    snapshot.limited,
+    snapshot.resumed,
+    rows,
+    session.viewer,
+    agentChoices,
+  ]);
   const authors = [...new Set(rows.flatMap(rowProfileIds))].sort().join(":");
   const profileGeneration = useProfileGeneration(session.profiles);
   useEffect(() => {

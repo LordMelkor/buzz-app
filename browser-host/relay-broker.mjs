@@ -1230,6 +1230,10 @@ export function relayBrokerPlugin({
       let gitReads = 0;
       let presenceFlight = false;
       let sidebarUploads = 0;
+      // Decode uploads past the slots wait their turn. The app starts several
+      // at once, and the native host serves them all. A waiting upload is not
+      // read, so the slots still bound what is buffered.
+      const sidebarUploadQueue = [];
       let attachmentUploads = 0;
       const libraryReads = new Map();
       const sidebarMutations = new Map();
@@ -1612,9 +1616,8 @@ export function relayBrokerPlugin({
             const readStateDecode =
               followsDecode || route === "/api/relay/read-state-decode";
             const kitDecode = route === "/api/relay/channel-kit-decode";
-            if (sidebarUploads >= SIDEBAR_UPLOAD_SLOTS)
-              return json(res, 429, { error: "Sidebar decoder is busy" });
-            sidebarUploads++;
+            if (sidebarUploads < SIDEBAR_UPLOAD_SLOTS) sidebarUploads++;
+            else await new Promise((turn) => sidebarUploadQueue.push(turn));
             // Whole-upload deadline, not an idle timeout that trickled bytes reset.
             const deadline = setTimeout(() => req.destroy(), SIDEBAR_UPLOAD_MS);
             deadline.unref();
@@ -1657,7 +1660,10 @@ export function relayBrokerPlugin({
                 });
             } finally {
               clearTimeout(deadline);
-              sidebarUploads--;
+              // A finished upload hands its slot to the next one waiting.
+              const next = sidebarUploadQueue.shift();
+              if (next) next();
+              else sidebarUploads--;
             }
           }
           if (

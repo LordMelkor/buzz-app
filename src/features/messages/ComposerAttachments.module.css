@@ -7,9 +7,13 @@
   gap: var(--space-2);
   min-width: 0;
 }
+/* Blank link cards alone keep the section mounted but take no space. */
+.attachments[hidden] {
+  display: none;
+}
 .list {
-  /* Match VoiceNoteCard: 36px control, 8px block padding, 1px border. */
-  --attachment-chip-height: calc(36px + 2 * var(--space-2) + 2px);
+  /* The rail's small slot, so chips, tiles and link cards share one line. */
+  --attachment-chip-height: var(--rail-small-height);
   align-items: center;
   gap: var(--space-1h);
   list-style: none;
@@ -83,6 +87,26 @@ html[data-keyboard-navigation] .preview:focus-visible {
 }
 .item:not([data-media]) {
   padding-inline-end: calc(var(--space-6) + var(--space-1));
+}
+/* A chip takes the small slot, as a sent file does. A failed upload leaves
+   it, so its recovery controls have room. */
+.item:not([data-media], [data-upload-error]) {
+  width: var(--rail-small-width);
+  height: var(--rail-small-height);
+}
+/* The draft's link cards are the row's own items, beside its chips. The item
+   stays a box-less wrapper even when hidden: its cards, all blank then, go on
+   reporting. */
+.links,
+.links > [role="group"] {
+  display: contents;
+}
+/* A lone link card leaves room for the chip beside it to peek in. */
+.list:has(> .links:not([hidden]) ~ li:not([hidden]))
+  .links
+  > [role="group"]
+  > * {
+  max-width: calc(100% - var(--space-8));
 }
 .details {
   flex: 1;
@@ -198,6 +222,11 @@ html[data-keyboard-navigation] .preview:focus-visible {
   min-width: min(14rem, 100%);
   width: 21rem;
   max-width: 100%;
+}
+.voiceItem:not([data-upload-error]) {
+  flex: none;
+  min-width: 0;
+  width: var(--rail-small-width);
 }
 
 .progress {

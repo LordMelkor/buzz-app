@@ -116,7 +116,12 @@ import { useReferenceDirectory } from "./ReferenceText";
 import { withoutRelayNotice } from "../relay/relayed-from";
 import { EditedMarker, MessageMarkdown } from "./MessageMarkdown";
 import { type DetailsState, DetailsMessage } from "./DetailsMessage";
-import { MessageAttachments, useAttachmentGroups } from "./MessageAttachments";
+import {
+  attachmentCards,
+  inRail,
+  MessageAttachments,
+  useAttachmentGroups,
+} from "./MessageAttachments";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import { useComposerScope } from "./composer-overlay";
 import {
@@ -156,6 +161,10 @@ import { messageCopyLink, messageCopyText } from "./message-copy";
 import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
+import {
+  channelTyping,
+  useChannelTypingSubscription,
+} from "../relay/use-channel-typing";
 
 export type MessageLinkOrigin = Readonly<{
   rootId?: string;
@@ -673,8 +682,9 @@ function MessageRowContent({
   const rowRef = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   // The summary leaves when its thread's last work ends with no reply; a
-  // focused one hands focus to the row's menu, as its activity bubble did.
-  const handBackSummaryFocus = useCallback((node: HTMLButtonElement) => {
+  // focused one, or a focused accessory on its line, hands focus to the row's
+  // menu, as its activity bubble did.
+  const handBackSummaryFocus = useCallback((node: HTMLElement) => {
     const document = node.ownerDocument;
     if (!node.contains(document.activeElement)) return;
     queueMicrotask(() => {
@@ -682,6 +692,11 @@ function MessageRowContent({
         menuTrigger.current?.focus({ preventScroll: true });
     });
   }, []);
+  const summaryLineRef = useCallback(
+    (node: HTMLDivElement | null) =>
+      node ? () => handBackSummaryFocus(node) : undefined,
+    [handBackSummaryFocus],
+  );
   const active = useConversationPresentation();
   const forward = useForwardMessage();
   const replyHeld = useReplyHold().held;
@@ -928,16 +943,33 @@ function MessageRowContent({
     keepMounted: keepRowMounted,
     onOpenMediaReview,
   };
-  const attachmentContent = (copied = false) =>
-    attachmentGroups.some(
+  const copiedGroups = (copied: boolean) =>
+    attachmentGroups.filter(
       (group) => copiedUrls.has(group[0]?.url ?? "") === copied,
-    ) && (
+    );
+  const railCards = (copied = false) =>
+    attachmentCards({
+      ...attachmentList,
+      attachments: copiedGroups(copied).filter(inRail).flat(),
+      onLent: trackLent,
+    });
+  const railProps = {
+    messageId: row.id,
+    onOpenLink: openLink,
+    list: observeAttachments,
+    onMedia: trackMedia,
+    brief: row.audience === "details" ? row.id : undefined,
+  };
+  const copiedCards = railCards(true);
+  const cards = railCards();
+  const attachmentContent = (copied = false) =>
+    copiedGroups(copied).some((group) => !inRail(group)) && (
       <MessageAttachments
         {...attachmentList}
-        groups={attachmentGroups.filter(
-          (group) => copiedUrls.has(group[0]?.url ?? "") === copied,
-        )}
+        groups={copiedGroups(copied).filter((group) => !inRail(group))}
         forwarded={copied}
+        // A forward keeps its list.
+        masonry={!copied}
         mode={mediaMode}
         scope={scope}
         mediaSeek={mediaSeek}
@@ -985,7 +1017,19 @@ function MessageRowContent({
           snapshot={row.forward.snapshot}
           session={session}
           onOpenLink={openLink}
-          attachments={attachmentContent(true)}
+          attachments={
+            <>
+              {attachmentContent(true)}
+              {copiedCards.length > 0 && (
+                <LinkPreviews
+                  {...railProps}
+                  links={[]}
+                  registry={undefined}
+                  attachments={copiedCards}
+                />
+              )}
+            </>
+          }
         >
           <MessageMarkdown
             directory={directory}
@@ -1446,13 +1490,51 @@ function MessageRowContent({
         return true;
       }
     : undefined;
+  // The summary line: the reply summary, then any summary accessories inline
+  // after it. The host owns the line's wrapping and own-row mirroring.
+  const renderSummaryLine = (activity?: MessageSummaryActivity) => {
+    const summary = renderMessageSummary(activity);
+    return summary && session && scope && extensions?.accessories ? (
+      <div
+        ref={summaryLineRef}
+        className={styles.summaryLine}
+        data-summary-line=""
+      >
+        {summary}
+        <ComposerAccessories
+          registry={extensions.accessories}
+          placement="summary"
+          messageLayout={layout}
+          session={session}
+          scope={scope}
+          channelId={row.channelId}
+          threadRootId={row.threadRootId}
+          message={row}
+          onFocusedRemoval={() =>
+            menuTrigger.current?.focus({ preventScroll: true })
+          }
+          openThread={openSummaryThread}
+          canOpen={canOpenLink ?? (() => false)}
+          open={openLink}
+        />
+      </div>
+    ) : (
+      summary
+    );
+  };
   // An accessory may decorate the thread summary; without accessories the
-  // summary shows alone.
-  const summaryContent = () =>
+  // summary shows alone. A one-line row places the bare summary in its line.
+  const summaryContent = (line = true) =>
     active && session && scope && extensions?.accessories ? (
       <ComposerAccessories
         registry={extensions.accessories}
-        renderMessageSummary={summaryThread ? renderMessageSummary : undefined}
+        renderMessageSummary={
+          summaryThread
+            ? line
+              ? renderSummaryLine
+              : renderMessageSummary
+            : undefined
+        }
         session={session}
         scope={scope}
         channelId={row.channelId}
@@ -1821,19 +1903,19 @@ function MessageRowContent({
                   {reactionsInBubble && !withoutReactions && reactionContent}
                 </div>
               )}
-              {previewed.length > 0 && (
+              {attachmentContent()}
+              {(previewed.length > 0 || cards.length > 0) && (
                 <LinkDismissalScope row={shown} session={session}>
                   <LinkPreviews
+                    {...railProps}
                     links={previewed}
-                    messageId={row.id}
                     registry={linkPreviewRegistry}
-                    onOpenLink={openLink}
                     settings={extensions?.settings}
+                    attachments={cards}
                     align={viewerAligned ? "end" : "start"}
                   />
                 </LinkDismissalScope>
               )}
-              {attachmentContent()}
               {!editedInBody && !editedInBubble && shown.edited && (
                 <EditedMarker />
               )}
@@ -1859,7 +1941,7 @@ function MessageRowContent({
     <>
       {messageActions(
         renderMessage(message, menuTrigger, {
-          summary: summaryThread ? summaryContent() : null,
+          summary: summaryThread ? summaryContent(false) : null,
           response: responseContent(),
           reactions: withoutReactions ? null : reactionContent,
           toolbar: withToolbar ? messageActions() : null,
@@ -2798,16 +2880,12 @@ function useThreadAgents(
     messageThreadRootId,
   );
   const get = () =>
-    session?.typing
-      .snapshot()
-      .filter(
-        (entry) =>
-          entry.channelId === channelId && entry.threadRootId === rootId,
-      )
+    channelTyping(session?.typing, channelId)
+      .filter((entry) => entry.threadRootId === rootId)
       .map((entry) => entry.pubkey)
-      .join(",") ?? "";
+      .join(",");
   const keys = useSyncExternalStore(
-    session?.typing.subscribe ?? noSubscribe,
+    useChannelTypingSubscription(session?.typing, channelId),
     get,
     get,
   );

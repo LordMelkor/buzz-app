@@ -110,7 +110,7 @@ mod linux {
     use std::rc::Rc;
 
     use url::Url;
-    use webkit2gtk::glib::Cast;
+    use webkit2gtk::glib::object::Cast;
     use webkit2gtk::{
         NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
         PolicyDecisionType, PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt,

@@ -105,6 +105,10 @@ export const test = base.extend({
   readState: [false, { option: true }],
   // Pending NIP-SL scheduled messages the viewer has in channels[0].
   scheduledSends: [0, { option: true }],
+  // How many of those, from the first, the relay reports as failed.
+  scheduledFailed: [0, { option: true }],
+  // One more, a reply in the thread of channels[0]'s newest message.
+  scheduledThreadReply: [false, { option: true }],
   threadUnread: [false, { option: true }],
   presenceThreadAuthors: [0, { option: true }],
   threadUnreadMentions: [false, { option: true }],
@@ -222,6 +226,8 @@ export const test = base.extend({
       profileTimeZone,
       readState,
       scheduledSends,
+      scheduledFailed,
+      scheduledThreadReply,
       threadUnread,
       presenceThreadAuthors,
       threadUnreadMentions,
@@ -405,6 +411,26 @@ export const test = base.extend({
         );
       },
     );
+    // Relay-signed NIP-SL statuses: the conversation was archived.
+    const scheduledStatuses = scheduledInstructions
+      .slice(0, scheduledFailed)
+      .map((instruction) => {
+        const d = instruction.tags.find(([key]) => key === "d")?.[1];
+        return sign(
+          30361,
+          [
+            ["d", `${instruction.pubkey}:${d}`],
+            ["p", instruction.pubkey],
+            ["status", "failed"],
+            ["generation", "1"],
+            ["reason", "archived"],
+            ["expiration", String(scheduleTime + 2_592_000)],
+          ],
+          "",
+          relayKey,
+          scheduleTime,
+        );
+      });
     const profiles = new Map(
       ["primary", "secondary"].map((community) => [
         community,
@@ -730,6 +756,36 @@ export const test = base.extend({
           }),
         );
       }
+    if (scheduledThreadReply) {
+      const root = histories.get(`primary/${channels[0]}`)?.at(-1);
+      if (!root)
+        throw new Error("scheduledThreadReply needs a message to reply to");
+      const notBefore =
+        scheduleTime + 3600 * (scheduledInstructions.length + 1);
+      const inner = sign(
+        9,
+        [
+          ["h", channels[0]],
+          ["e", root.id, "", "root"],
+        ],
+        "Scheduled thread reply",
+        userKey,
+        notBefore,
+      );
+      scheduledInstructions.push(
+        sign(
+          30360,
+          [
+            ["d", "f".repeat(32)],
+            ["generation", "1"],
+            ["not_before", String(notBefore)],
+          ],
+          JSON.stringify(inner),
+          userKey,
+          scheduleTime,
+        ),
+      );
+    }
     // The app's unread read takes the newest 500 events across joined channels.
     if (firstSeenHistory)
       histories.set(
@@ -1279,7 +1335,11 @@ export const test = base.extend({
     const answer = (community, filter) => {
       if (filter.kinds?.includes(30360))
         return filter.authors?.includes(viewer) ? scheduledInstructions : [];
-      if (filter.kinds?.includes(30361)) return [];
+      if (filter.kinds?.includes(30361))
+        return scheduledStatuses.filter(
+          (status) =>
+            !filter["#d"] || filter["#d"].includes(status.tags[0]?.[1] ?? ""),
+        );
       if (
         (openingAdminSetup || newChatCreation) &&
         (filter.ids || filter.kinds?.includes(9007))

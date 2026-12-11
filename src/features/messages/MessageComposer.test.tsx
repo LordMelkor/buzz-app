@@ -88,6 +88,7 @@ import { ConversationPresentation } from "../conversation/ConversationPresentati
 import { AgentsContext } from "../agents/react";
 import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
+import { SETTLE_MS } from "./ComposerLinkPreviews";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { FixedDirectMessage } from "./mention-admission";
 import { ThreadPanel } from "./ThreadPanel";
@@ -15880,7 +15881,55 @@ it.each([false, true])(
   },
 );
 
-it("drops the attachments mark while a row-requested edit holds pending items", async () => {
+it("leads the attachments row with a draft's link cards, and a blank card alone takes no place", async () => {
+  const web = {
+    id: "web",
+    key: "test/web",
+    pluginId: "test",
+    revision: "1",
+    title: "Web",
+    order: 100,
+    drafts: true,
+    matches: (url: string) => url.startsWith("https://"),
+    component: ({ url }) =>
+      url.includes("blank") ? <span hidden /> : <a href={url}>Card {url}</a>,
+  } as Contribution<LinkPreviewRenderer>;
+  const previews = [web];
+  const none: readonly never[] = [];
+  const h = await mountUploadComposer({
+    extensions: {
+      tools: { snapshot: () => none, subscribe: () => () => {} },
+      inline: { snapshot: () => none, subscribe: () => () => {} },
+      linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+    },
+  });
+  h.fill("see https://blank.example/1");
+  const section = () =>
+    within(h.container).getByRole("region", { hidden: true });
+  await waitFor(() =>
+    expect(
+      h.container.querySelector("[data-link-preview-card]"),
+    ).not.toBeNull(),
+  );
+  expect(section()).not.toBeVisible();
+  expect(h.form()).not.toHaveAttribute("data-attachments");
+
+  h.fill("see https://pages.example/1");
+  await screen.findByRole("link", { name: "Card https://pages.example/1" });
+  expect(section()).toBeVisible();
+  expect(h.form()).toHaveAttribute("data-attachments");
+
+  attachByPaste(h.input(), attachmentFile("pending.txt"));
+  const rows = await within(
+    within(h.container).getByRole("region", { name: "Attachments" }),
+  ).findAllByRole("listitem");
+  expect(rows.map((row) => row.textContent)).toEqual([
+    "Card https://pages.example/1",
+    expect.stringContaining("pending.txt"),
+  ]);
+});
+
+it("drops the attachments mark while a row-requested edit holds pending items, and a cancel restores the draft's own link card at once", async () => {
   // Arrow-up refuses to edit over pending items; the row's Edit action does not.
   const h = await mountUploadComposer({ editable: true });
   const viewer = h.owner.session.viewer;
@@ -15891,7 +15940,23 @@ it("drops the attachments mark while a row-requested edit holds pending items", 
     scope = useMessageEditScope();
     return null;
   }
-  const row = editableMessage({ authorId: viewer });
+  const web = {
+    id: "web",
+    key: "test/web",
+    pluginId: "test",
+    revision: "1",
+    title: "Web",
+    order: 100,
+    drafts: true,
+    matches: (url: string) => url.startsWith("https://"),
+    component: ({ url }) => <a href={url}>Card {url}</a>,
+  } as Contribution<LinkPreviewRenderer>;
+  const previews = [web];
+  const none: readonly never[] = [];
+  const row = editableMessage({
+    authorId: viewer,
+    content: "see https://edited.example/b",
+  });
   const view = render(
     <MessageEditScope>
       <Probe />
@@ -15901,24 +15966,39 @@ it("drops the attachments mark while a row-requested edit holds pending items", 
         channelId="channel"
         channelName="General"
         editMessages={[row]}
+        extensions={{
+          tools: { snapshot: () => none, subscribe: () => () => {} },
+          inline: { snapshot: () => none, subscribe: () => () => {} },
+          linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+        }}
       />
     </MessageEditScope>,
     { wrapper: ToastProvider },
   );
   const form = within(view.container).getByRole("form");
-  attachByPaste(
-    within(view.container).getByRole("textbox"),
-    attachmentFile("pending.txt"),
+  const input = within(view.container).getByRole<ComposerInputElement>(
+    "textbox",
   );
+  fillComposer(input, "see https://draft.example/a");
+  await screen.findByRole("link", { name: "Card https://draft.example/a" });
+  attachByPaste(input, attachmentFile("pending.txt"));
   await waitFor(() => expect(form).toHaveAttribute("data-attachments"));
   act(() => scope?.current?.(row));
   expect(form).toHaveAttribute("data-editing");
   expect(form).not.toHaveAttribute("data-attachments");
+  // Long enough for the edit's own text to settle, were it read.
+  await act(() => new Promise((done) => setTimeout(done, SETTLE_MS + 100)));
   fireEvent.click(
     within(view.container).getByRole("button", { name: "Cancel edit" }),
   );
   expect(form).not.toHaveAttribute("data-editing");
   expect(form).toHaveAttribute("data-attachments");
+  expect(
+    screen.getByRole("link", { name: "Card https://draft.example/a" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "Card https://edited.example/b" }),
+  ).toBeNull();
   await waitFor(() =>
     expect(within(view.container).getByText("pending.txt")).toBeVisible(),
   );

@@ -1556,6 +1556,94 @@ it("renders each framed workspace once with creation controls and restores the o
   }
 });
 
+it("offers a plugin's preferred create action in a workspace header while the plugin runs", async () => {
+  const h = createSoloRegionFixture(viewer);
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    writeStar: async () => [],
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { chat: "work" },
+      starred: [],
+      muted: [],
+    }),
+  });
+  await preferences.queries.ensure();
+  Object.assign(h.session, { sidebarPreferences: preferences.queries });
+  h.roster([
+    {
+      id: "chat",
+      name: "Chat",
+      channelType: "solo",
+      creator: viewer,
+      cached: true,
+    },
+  ]);
+  const run = vi.fn();
+  const view = render(
+    <ToastProvider>
+      <PrimarySidebar
+        relay={h.relay}
+        navigator={h.navigator}
+        target={conversationTarget(h.scope, "chat")}
+      >
+        {null}
+      </PrimarySidebar>
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  try {
+    await screen.findByRole("button", { name: "New chat in Work" });
+    const plugin = h.root
+      .extend({ pluginOwner: { id: "notes", revision: "one" } })
+      .plugin((ctx) => {
+        if (ctx.soloNavigation?.workspaceCreateActions !== true)
+          throw new Error("Missing workspace create actions");
+        ctx.soloNavigation.registerWorkspaceCreateAction?.({
+          id: "new-doc",
+          label: "New doc",
+          icon: <svg data-testid="doc-icon" />,
+          preferred: true,
+          run,
+        });
+      });
+    await act(() => plugin.await());
+    const primary = await screen.findByRole("button", {
+      name: "New doc in Work",
+    });
+    await user.click(primary);
+    expect(run).toHaveBeenCalledWith({
+      binding: expect.objectContaining({ scope: h.scope, viewer }),
+      place: { kind: "workspace", id: "work", name: "Work" },
+      trigger: primary,
+    });
+    await user.click(
+      screen.getByRole("button", { name: "New options in Work" }),
+    );
+    expect(
+      (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+    ).toEqual(["New doc", "New chat", "New channel", "New DM"]);
+    await user.keyboard("{Escape}");
+    // A cached connection has no Solo binding to run the action with.
+    act(() => h.cache());
+    expect(
+      await screen.findByRole("button", { name: "New chat in Work" }),
+    ).toBeVisible();
+    act(() => h.cache(false));
+    expect(
+      await screen.findByRole("button", { name: "New doc in Work" }),
+    ).toBeVisible();
+    await act(() => plugin.dispose());
+    expect(
+      await screen.findByRole("button", { name: "New chat in Work" }),
+    ).toBeVisible();
+  } finally {
+    view.unmount();
+    preferences.dispose();
+    await h.dispose();
+  }
+});
+
 it("keeps a workspace name editor through a write outage, and a late save never closes a newer edit", async () => {
   const h = createSoloRegionFixture(viewer);
   const groups = {

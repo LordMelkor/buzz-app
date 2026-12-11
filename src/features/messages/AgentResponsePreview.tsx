@@ -50,6 +50,9 @@ export function AgentResponsePreview({
       openProfile(target);
     };
   };
+  // These buttons open a profile, not the activity. They opt out of the
+  // activity focus handoff, so focus leaving a retired bubble lands on the
+  // next activity bubble, not on the name or portrait above it.
   const nameClick = profileClick(pubkey);
   const Author = nameClick ? "button" : "span";
   const portraits = avatars.map((agent) => ({
@@ -87,6 +90,7 @@ export function AgentResponsePreview({
                     type={onClick ? "button" : undefined}
                     className={`${styles.agentAvatarGroupItem}${onClick ? ` ${styles.agentProfileButton}` : ""}`}
                     data-buzz-ui={onClick ? "" : undefined}
+                    data-focus-handoff-skip={onClick ? "" : undefined}
                     title={agent.name}
                     aria-label={
                       onClick ? `View ${agent.name} profile` : undefined
@@ -117,6 +121,7 @@ export function AgentResponsePreview({
                         : undefined
                     }
                     data-buzz-ui={nameClick ? "" : undefined}
+                    data-focus-handoff-skip={nameClick ? "" : undefined}
                     onClick={nameClick}
                   >
                     <RobotIcon

@@ -304,6 +304,8 @@ function InboxList({
 }) {
   const previewId = useId();
   const list = useChannelRoster(session.channels);
+  // This page shows activity from every conversation: hear it at once.
+  useEffect(() => session.foreground?.(), [session]);
   // Rows and filters look channels up by id on every render.
   const channelById = useMemo(
     () => new Map(list.channels.map((channel) => [channel.id, channel])),

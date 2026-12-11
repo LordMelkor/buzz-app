@@ -627,6 +627,35 @@ export function createChannelStore(
   function savedMetadata(id: string) {
     return pendingMetadata.has(id) ? (true as const) : undefined;
   }
+  function previewOf(id: string) {
+    return (
+      windows.get(id)?.preview ??
+      tails.peek(id)?.preview ??
+      messagePreview(heads.peek(id)?.rows)
+    );
+  }
+  /** Live traffic moves only the previews of the channels it reaches. Patch
+   * those rows rather than rebuild the list for each message. A changed
+   * roster still rebuilds it. */
+  function setPreviews(ids: ReadonlySet<string>) {
+    if ((discovery?.revision ?? 0) !== publishedDiscoveryRevision)
+      return setList(list);
+    const patched = new Map<string, ChannelSummary>();
+    for (const channel of list.channels) {
+      if (!ids.has(channel.id)) continue;
+      const preview = previewOf(channel.id);
+      if (preview !== channel.preview)
+        patched.set(channel.id, Object.freeze({ ...channel, preview }));
+    }
+    if (!patched.size) return;
+    list = Object.freeze({
+      ...list,
+      channels: publishStable(
+        list.channels.map((channel) => patched.get(channel.id) ?? channel),
+      ),
+    });
+    notify(listListeners);
+  }
   function setList(next: ChannelList, discoveryChanged = false) {
     const previous = new Map(
       list.channels.map((channel) => [channel.id, channel]),
@@ -637,10 +666,7 @@ export function createChannelStore(
     const channels = next.channels.map((channel) => {
       const pending = metadataPending(channel.id);
       const metadataCached = savedMetadata(channel.id);
-      const preview =
-        windows.get(channel.id)?.preview ??
-        tails.peek(channel.id)?.preview ??
-        messagePreview(heads.peek(channel.id)?.rows);
+      const preview = previewOf(channel.id);
       const old = previous.get(channel.id);
       return old &&
         old.name === channel.name &&
@@ -5061,7 +5087,7 @@ export function createChannelStore(
         tails.set(channelId, next, tailBytes(next));
       }
     }
-    setList(list);
+    setPreviews(changedChannels);
   }
   /** Re-evaluate retained channel inputs at the session's access boundary, not
    * only the revoked channel: an auxiliary may reference several channels. */
@@ -5207,6 +5233,8 @@ export function createChannelStore(
     canAccess: authorized,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
+    /** A reader has this conversation's timeline mounted. */
+    watched: (id: string) => !!windowListeners.get(id)?.size,
     unlisted,
     purgeAccess,
     denyChannel,

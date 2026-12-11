@@ -90,14 +90,21 @@ External plugins use the [panel API in the authoring guide](../../../docs/plugin
 
 ## Preview rail
 
-A message's link-preview cards sit in one `ScrollRow` under its body, in the
-order the message names them. The rail gives every card whose renderer sets
-`rail: true` the same small slot: 58px tall at the default text size, growing
-with it, and `min(100%, 24rem)` wide, set once as `--rail-small-height` and
-`--rail-small-width` on the rail. The slot clips whatever draws past it. Under
-the viewer's own bubble the cards end at its edge, as the bubble does; a row
-too wide to fit starts at its first card and scrolls. Compact mode and the
-composer's draft cards, which use the same rail, start at the start edge.
+A message's photos and videos come first under its body, in the photo
+masonry below. Its files and audio clips follow in one `ScrollRow`, in the
+order it attaches them, and its link-preview cards come last in the same row,
+in the order the message names them: what the message carries beyond its text
+comes before the links it repeats.
+The rail gives the host's file and audio cards, and every card whose renderer
+sets `rail: true`, the same small slot: 58px tall at the default text size,
+growing with it, and `min(100%, 24rem)` wide, set once as `--rail-small-height`
+and `--rail-small-width` on the rail. The slot clips whatever draws past it.
+Under the viewer's own bubble the cards end at its edge, as the bubble does; a
+row too wide to fit starts at its first card and scrolls. Compact mode and the
+composer start them at the start edge. In the composer, a draft's link cards
+lead its attachment row, which keeps its images and videos as compact tiles.
+File and audio chips take the small slot; a chip whose upload failed leaves
+it, so its error and recovery fit.
 
 - Draw cards with [`SmallCard`](../../features/messages/SmallCard.tsx), built
   on `ContentCard`: a 40px tile, a one-line title, one caption line, an
@@ -110,6 +117,22 @@ composer's draft cards, which use the same rail, start at the start edge.
 - Forms, comments, confirm steps and **Show more** go in the card's panel.
   Clicking the card opens it.
 - Renderers without `rail` keep the size they draw.
+
+A sent message's photos, with any videos among them, sit in a masonry box
+15rem (`--rail-large-height`) tall, whatever the column's width. When they
+all fit at that height, with a little squeeze allowed, they take one row at
+their own widths, which never stretches: a short row ends at the start edge,
+or at the end edge under the viewer's own bubble. Otherwise they take two rows
+that share the height, each justified to the column. Every tile keeps its
+photo's shape held between 0.6 and 2 and crops to it, so the box is its final
+size on the first frame and never moves as pictures load. Photos that don't
+fit in two rows fold into a "+N" on the last tile, which opens the gallery
+there; N follows the column's width. The masonry is one media group: its
+disclosure hides and shows it whole. A video plays in its tile with the
+player's controls while the photos open the gallery; videos with no photo
+beside them keep their full-size players, and a lone photo keeps its own
+frame, so a small one isn't enlarged nor a panorama cropped. Hosts with no
+gallery, forwards and the details reader keep the attachment list.
 
 ## Introductions
 

@@ -1,11 +1,15 @@
-/* Scrolling sideways clips the block axis too, so the inset gives focus rings
-   room and the negative margin keeps the row where the cards sit. The small
-   slot is the box every opted-in card gets, whatever it draws. */
-.previews {
+/* The small slot is the box every opted-in card gets, whatever it draws, in
+   any rail: a message's or the composer's. */
+.rail {
   /* SmallCard's height: a 2.5rem tile, card padding and a 1px edge. Rem, so
      the slot grows with enlarged text instead of clipping it. */
   --rail-small-height: calc(3.5rem + 2px);
   --rail-small-width: min(100%, 24rem);
+  --rail-large-height: 15rem;
+}
+/* Scrolling sideways clips the block axis too, so the inset gives focus rings
+   room and the negative margin keeps the row where the cards sit. */
+.previews {
   align-items: flex-start;
   gap: var(--space-2);
   margin: calc(var(--space-half) - var(--space-1)) calc(-1 * var(--space-1))

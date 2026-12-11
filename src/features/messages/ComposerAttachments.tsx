@@ -5,7 +5,7 @@ import type {
 import { AttachmentView } from "../conversation/AttachmentView";
 import { AttachmentDownloadContext } from "./AttachmentDownloadContext";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { FfmpegInstall } from "./FfmpegInstall";
 import { FileTypeIcon } from "./FileTypeIcon";
 import fileIconStyles from "./FileTypeIcon.module.css";
@@ -27,6 +27,7 @@ import {
 import { XIcon } from "../../shared/design-system/icons";
 import type { DraftAttachment } from "./attachment-draft";
 import styles from "./ComposerAttachments.module.css";
+import railStyles from "./LinkPreviews.module.css";
 import { useMediaElementSource } from "./use-media-element-source";
 
 /** Follows the relay's refusal of a file's type, which offers no Retry. */
@@ -48,6 +49,8 @@ export function ComposerAttachments({
   remove,
   retry,
   media,
+  links,
+  linksDrawn = false,
   onExitComplete,
 }: {
   renderers?: ContributionReader<AttachmentRenderer> | undefined;
@@ -59,6 +62,10 @@ export function ComposerAttachments({
   remove(id: string): void;
   /** Without it, failed uploads offer no Retry. */
   retry?: ((id: string) => void) | undefined;
+  /** The draft's link cards, which lead the row as a sent message's do. */
+  links?: ReactNode;
+  /** Whether any of `links` draws; blank cards alone leave the section hidden. */
+  linksDrawn?: boolean;
   /** The section finished animating out after the last item was removed. */
   onExitComplete?: (() => void) | undefined;
 }) {
@@ -74,7 +81,8 @@ export function ComposerAttachments({
     reducedMotion ||
     document.documentElement.hasAttribute("data-keyboard-navigation");
   // Items present when the composer mounts are a returning draft, not new picks.
-  const shown = items.length + gifs.length > 0;
+  const held = items.length + gifs.length > 0;
+  const shown = held || !!links;
   const [mounted, setMounted] = useState(shown);
   if (shown && !mounted) setMounted(true);
   const [restored, setRestored] = useState(shown);
@@ -94,8 +102,9 @@ export function ComposerAttachments({
         {shown && (
           <motion.section
             key="attachments"
-            aria-label="Attachments"
+            aria-label={held ? "Attachments" : "Link previews"}
             className={styles.attachments}
+            hidden={!held && !linksDrawn}
             initial={instant ? false : { height: 0, overflow: "hidden" }}
             animate={{
               height: "auto",
@@ -115,9 +124,14 @@ export function ComposerAttachments({
           >
             <ScrollRow
               as="ul"
-              className={styles.list}
-              data-compact-media={mixed || undefined}
+              className={`${railStyles.rail} ${styles.list}`}
+              data-compact-media={mixed || !!links || undefined}
             >
+              {links && (
+                <li className={styles.links} hidden={!linksDrawn}>
+                  {links}
+                </li>
+              )}
               <AnimatePresence initial={!instant && !restored} propagate>
                 {/* GIFs precede uploads in the sent message, so here as well. */}
                 {gifs.map((gif) => (
@@ -306,6 +320,7 @@ function AttachmentItem({
         aria-label={item.file.name}
         className={styles.voiceItem}
         data-voice-draft
+        data-upload-error={uploadFailed || undefined}
       >
         <AttachmentDownloadContext value={false}>
           <AttachmentView
@@ -320,6 +335,8 @@ function AttachmentItem({
             }}
             source={source}
             placement="composer"
+            // A failed upload leaves the slot, so its recovery has room.
+            rail={!uploadFailed}
             onRemove={disabled ? undefined : () => remove(item.id)}
             fallback={
               <div>
