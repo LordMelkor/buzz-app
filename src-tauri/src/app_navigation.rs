@@ -10,11 +10,12 @@
 //!
 //! Tauri's `on_navigation` callback carries only the URL, and Wry invokes it
 //! for subframes as well as the main frame on macOS and Linux. macOS wraps
-//! Wry's `WKNavigationDelegate` to check `targetFrame` pre-request; on Linux
-//! with WebKitGTK below 2.56, pre-request target-frame information is
-//! unavailable, so an unhandled page link sends one GET and waits for response
-//! headers (or load failure) before cancelling pre-commit and opening the
-//! system browser.
+//! Wry's `WKNavigationDelegate` to check `targetFrame` pre-request, falling
+//! back to URL-only page blocking if wrapping fails. On Linux, because the
+//! `webkit2gtk` bindings do not expose WebKitGTK 2.56's
+//! `webkit_navigation_action_get_target_frame_info`, an unhandled page link
+//! always sends one GET and waits for response headers (or load failure) before
+//! cancelling pre-commit and opening the system browser.
 
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Manager;
@@ -23,8 +24,12 @@ use url::Url;
 
 pub(crate) fn init() -> TauriPlugin<tauri::Wry> {
     let builder = Builder::new("app-navigation");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     let builder = builder.on_navigation(|webview, url| {
+        #[cfg(target_os = "macos")]
+        if !macos::fallback_active() {
+            return true;
+        }
         let development = development_origin(webview);
         if allows_navigation(url, development.as_ref(), NavigationTarget::Page) {
             return true;
@@ -199,6 +204,7 @@ mod linux {
 mod macos {
     use std::ffi::c_void;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -210,6 +216,15 @@ mod macos {
     use url::Url;
 
     use super::{allows_navigation, NavigationTarget};
+
+    /// Process-wide one-way latch set when wrapping Wry's navigation delegate
+    /// fails, switching macOS `.on_navigation` to URL-only page blocking so
+    /// page links fail closed rather than replacing the app.
+    static FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn fallback_active() -> bool {
+        FALLBACK_ACTIVE.load(Ordering::Acquire)
+    }
 
     /// Unique address used as the Objective-C associated-object key storing the
     /// proxy on Wry's own navigation delegate.
@@ -308,6 +323,7 @@ mod macos {
         // SAFETY: Wry's macOS platform webview is a `WKWebView`.
         let webview = unsafe { &*platform.inner().cast::<WKWebView>() };
         if !install_on_webview(webview, development, Box::new(open_external)) {
+            FALLBACK_ACTIVE.store(true, Ordering::Release);
             eprintln!("App navigation delegate could not wrap Wry's navigation delegate");
         }
     }
