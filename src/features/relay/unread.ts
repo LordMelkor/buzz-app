@@ -325,12 +325,15 @@ export interface UnreadCapability {
     channelId: string,
     rootId: string,
   ): () => Promise<ReadMutationResult>;
-  /** `markChannelRead` serialised over every accessible listed channel that still
-   * shows unread evidence or a local mark. Channels with nothing to clear are
-   * skipped, so an already-read community costs no writes. One failing channel
-   * does not stop the rest; the first failure is rethrown after the sweep.
-   * Results omit per-channel Undo handles because later saves expire earlier ones. */
-  markAllChannelsRead(): Promise<readonly ReadMutationResult[]>;
+  /** `markChannelRead` serialised over every accessible listed channel, or only
+   * those in `channelIds`, that still shows unread evidence or a local mark.
+   * Channels with nothing to clear are skipped, so an already-read community
+   * costs no writes. One failing channel does not stop the rest; the first
+   * failure is rethrown after the sweep. Results omit per-channel Undo handles
+   * because later saves expire earlier ones. */
+  markAllChannelsRead(
+    channelIds?: ReadonlySet<string>,
+  ): Promise<readonly ReadMutationResult[]>;
   markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
@@ -3958,14 +3961,17 @@ export function createUnread({
           return result;
         });
     },
-    async markAllChannelsRead() {
+    async markAllChannelsRead(channelIds) {
       if (closed) throw new Error("Read target unavailable");
       // Decide the sweep from the list at invocation; channels granted later wait
       // for the next explicit action, like arrivals after a per-channel cut.
       const clickedAt = Math.floor(Date.now() / 1000);
       const selected = channels
         .list()
-        .channels.filter((channel) => allowed(channel.id))
+        .channels.filter(
+          (channel) =>
+            allowed(channel.id) && (!channelIds || channelIds.has(channel.id)),
+        )
         .filter((channel) => {
           const current = compute({ kind: "channel", channelId: channel.id });
           // The sidebar can be quiet while unopened replies still have receipts.

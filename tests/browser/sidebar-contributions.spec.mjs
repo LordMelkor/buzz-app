@@ -12,6 +12,7 @@ import {
   settleShellToggle,
 } from "./navigation.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
+import { holdReadingFocus, readJournal } from "./reading.mjs";
 
 appTest.use({ pluginFixtures: true });
 
@@ -465,6 +466,36 @@ appTest.describe("workspace composition", () => {
       ).toHaveCount(0);
     },
   );
+
+  appTest.describe(() => {
+    appTest.use({ readState: true });
+
+    appTest(
+      "a workspace of only Solo chats marks them from its menu",
+      async ({ page, app }) => {
+        await holdReadingFocus(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets`,
+        );
+        await openPage(page, "Messages");
+        const work = page.locator('[data-solo-workspace="work"]');
+        await expect(work).toContainText("Beta");
+        await work.getByRole("button", { name: "Work", exact: true }).focus();
+        await page.keyboard.press("Shift+F10");
+        await page
+          .getByRole("menuitem", { name: "Mark all as read", exact: true })
+          .click();
+        await expect(page.getByText("Marked all as read.")).toBeVisible();
+        // Alpha isn't in the workspace and stays unread.
+        await expect
+          .poll(async () => {
+            const frontiers = (await readJournal(page))?.state.frontiers ?? {};
+            return [!!frontiers.beta, !!frontiers.alpha];
+          })
+          .toEqual([true, false]);
+      },
+    );
+  });
 });
 
 appTest.describe("independent workspace controls", () => {
