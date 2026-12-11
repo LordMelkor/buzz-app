@@ -1739,85 +1739,100 @@ export function ChannelInventory({
     const muteable =
       queries.sidebarPreferences.muteWritable && !!preferences.data;
     const readable = queries.unread.sync().capability === "frontier-sync";
-    const intent = mute?.intents.get(channel.id);
-    const muted = intent?.pending
-      ? intent.muted
-      : (preferences.data?.muted.includes(channel.id) ?? false);
-    const muteItem =
-      muteable && mute ? (
-        <MenuItem
-          key="mute"
-          closeOnClick={false}
-          disabled={surface?.pending ?? readWrite?.pending ?? false}
-          onClick={() => changeMute(channel.id, channel.name, !muted, surface)}
-        >
-          <MenuIcon>
-            {muted ? <BellIcon size={14} /> : <BellSlashIcon size={14} />}
-          </MenuIcon>
-          {muted ? "Unmute" : "Mute"}
-        </MenuItem>
-      ) : undefined;
-    const menuLayout = sidebarRowMenuLayout(
-      sidebarRowMenuItems(
-        rowContributions,
-        sidebarRow(
-          channel,
-          pluginRowSectionKey(channel, sectionKey),
-          rowUnread.get(channel.id) ??
-            queries.unread.snapshot({ kind: "channel", channelId: channel.id }),
-          channel.id === shownSelected,
-        ),
-      ),
-      !!muteItem,
-    );
-    const rowMenuItem = (
-      item: ReturnType<typeof sidebarRowMenuItems>[number],
-    ) => (
-      <ContributionBoundary
-        key={item.key}
-        fallback={null}
-        resetIdentity={rowContributions}
-      >
-        <MenuItem
-          disabled={surface?.pending ?? readWrite?.pending ?? false}
-          onClick={() => {
-            try {
-              void Promise.resolve(item.onSelect()).catch((error) =>
-                console.error(`Row menu item failed: ${item.key}`, error),
-              );
-            } catch (error) {
-              console.error(`Row menu item failed: ${item.key}`, error);
+    const entries = [];
+    if (muteable && mute) {
+      const intent = mute.intents.get(channel.id);
+      const muted = intent?.pending
+        ? intent.muted
+        : (preferences.data?.muted.includes(channel.id) ?? false);
+      entries.push({
+        group: { id: "notifications", label: "Notifications" },
+        icon: <BellIcon size={14} />,
+        item: (
+          <MenuItem
+            key="mute"
+            closeOnClick={false}
+            disabled={surface?.pending ?? readWrite?.pending ?? false}
+            onClick={() =>
+              changeMute(channel.id, channel.name, !muted, surface)
             }
-          }}
-        >
-          <MenuIcon>{item.icon}</MenuIcon>
-          {item.label}
-        </MenuItem>
-      </ContributionBoundary>
-    );
-    if (menuLayout.notifications)
-      actions.push(
-        <MenuSubmenu key="notifications">
-          <MenuSubmenuTrigger>
+          >
             <MenuIcon>
-              <BellIcon size={14} />
+              {muted ? <BellIcon size={14} /> : <BellSlashIcon size={14} />}
             </MenuIcon>
-            Notifications
+            {muted ? "Unmute" : "Mute"}
+          </MenuItem>
+        ),
+      });
+    }
+    for (const item of sidebarRowMenuItems(
+      rowContributions,
+      sidebarRow(
+        channel,
+        pluginRowSectionKey(channel, sectionKey),
+        rowUnread.get(channel.id) ??
+          queries.unread.snapshot({ kind: "channel", channelId: channel.id }),
+        channel.id === shownSelected,
+      ),
+    )) {
+      entries.push({
+        group: item.group,
+        icon: (
+          <ContributionBoundary
+            fallback={null}
+            resetIdentity={rowContributions}
+          >
+            {item.icon}
+          </ContributionBoundary>
+        ),
+        item: (
+          <ContributionBoundary
+            key={item.key}
+            fallback={null}
+            resetIdentity={rowContributions}
+          >
+            <MenuItem
+              disabled={surface?.pending ?? readWrite?.pending ?? false}
+              onClick={() => {
+                try {
+                  void Promise.resolve(item.onSelect()).catch((error) =>
+                    console.error(`Row menu item failed: ${item.key}`, error),
+                  );
+                } catch (error) {
+                  console.error(`Row menu item failed: ${item.key}`, error);
+                }
+              }}
+            >
+              <MenuIcon>{item.icon}</MenuIcon>
+              {item.label}
+            </MenuItem>
+          </ContributionBoundary>
+        ),
+      });
+    }
+    for (const { submenu, items } of sidebarRowMenuLayout(entries)) {
+      if (!submenu) {
+        actions.push(...items);
+        continue;
+      }
+      actions.push(
+        <MenuSubmenu key={`group:${submenu.id}`}>
+          <MenuSubmenuTrigger>
+            <MenuIcon>{submenu.icon}</MenuIcon>
+            {submenu.label}
           </MenuSubmenuTrigger>
           <MenuSubmenuPopup
-            aria-label={`Notifications for ${channel.name}`}
+            aria-label={`${submenu.label} for ${channel.name}`}
             finalFocus={false}
           >
             <MenuGroup>
-              <MenuGroupLabel>Notifications</MenuGroupLabel>
+              <MenuGroupLabel>{submenu.label}</MenuGroupLabel>
             </MenuGroup>
-            {muteItem}
-            {menuLayout.notifications.map(rowMenuItem)}
+            {items}
           </MenuSubmenuPopup>
         </MenuSubmenu>,
       );
-    else if (muteItem) actions.push(muteItem);
-    actions.push(...menuLayout.flat.map(rowMenuItem));
+    }
     if (readable)
       actions.push(
         <ChannelReadMenuItem
