@@ -5216,7 +5216,8 @@ it.each(["row", "header"] as const)(
         await screen.findByRole("menuitem", { name: "Healthy item" }),
       ).toBeVisible();
       expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
-      await user.hover(screen.getByRole("menuitem", { name: "Notifications" }));
+      screen.getByRole("menuitem", { name: "Notifications" }).focus();
+      await user.keyboard("{ArrowRight}");
       const notifications = await screen.findByRole("menu", {
         name: "Notifications for alpha",
       });
@@ -5225,9 +5226,8 @@ it.each(["row", "header"] as const)(
           .getAllByRole("menuitem")
           .map((item) => item.textContent),
       ).toEqual(["Mute", "Snooze for an hour"]);
-      fireEvent.click(
-        within(notifications).getByRole("menuitem", { name: "Mute" }),
-      );
+      within(notifications).getByRole("menuitem", { name: "Mute" }).focus();
+      await user.keyboard("{Enter}");
       await waitFor(() =>
         expect(preferences.queries.snapshot().data?.muted).toEqual(["alpha"]),
       );
@@ -5302,16 +5302,16 @@ it("combines actions across plugins at the first group's position and keeps a lo
   const trigger = await screen.findByRole("menuitem", { name: "Export" });
   const items = screen.getAllByRole("menuitem");
   expect(items[items.indexOf(trigger) + 1]).toHaveAccessibleName("Pin channel");
-  await user.hover(trigger);
+  trigger.focus();
+  await user.keyboard("{ArrowRight}");
   const popup = await screen.findByRole("menu", { name: "Export for alpha" });
   expect(
     within(popup)
       .getAllByRole("menuitem")
       .map((item) => item.textContent),
   ).toEqual(["Text file", "Calendar events"]);
-  await user.click(
-    within(popup).getByRole("menuitem", { name: "Calendar events" }),
-  );
+  within(popup).getByRole("menuitem", { name: "Calendar events" }).focus();
+  await user.keyboard("{Enter}");
   expect(downloaded).toEqual(["alpha"]);
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 });
