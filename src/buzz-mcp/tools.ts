@@ -86,6 +86,7 @@ import { attestedOwner } from "../features/agents/owner-attestation";
 import type { AgentSettingsProposal } from "../features/agents/settings-proposal";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import { checkCodeBlocks } from "./code-blocks";
+import { deleteMemory, memoryVersion, writeMemory } from "./memory-write";
 import type {
   BuzzClient,
   BuzzEvent,
@@ -1697,56 +1698,25 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       throw new Error(
         "Leave out the version line from mem_get; pass the version as expected.",
       );
-    // A write must be dated after the entry it replaces, so it waits for a
-    // read that finds the entry or confirms there is none.
-    const { entries, deleted, partial } = await tools.client.memories(
-      key,
-      true,
-    );
-    const current = entries.find((entry) => entry.slug === key);
-    if (!current && partial)
-      throw new Error(`Memory ${key} could not be read; try again.`);
-    // Another session of this agent may have written it since this one read
-    // it (a session's `core` is a copy from when it started): replacing
-    // needs the version it was shown, so nothing it never saw is lost.
-    if (!current && expected)
+    const result = await writeMemory(tools.client, key, body, expected);
+    if (!result.saved)
       throw new Error(
-        `No memory ${key} to replace; leave out expected to create it.`,
+        {
+          unreadable: `Memory ${key} could not be read; try again.`,
+          missing: `No memory ${key} to replace; leave out expected to create it.`,
+          exists: `${key} exists. Read it with mem_get, keep what still holds, and pass its version as expected.`,
+          changed: `${key} changed since version ${expected}. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
+        }[result.problem],
       );
-    if (current && !expected)
-      throw new Error(
-        `${key} exists. Read it with mem_get, keep what still holds, and pass its version as expected.`,
-      );
-    if (current && expected !== (await memoryVersion(current.body)))
-      throw new Error(
-        `${key} changed since version ${expected}. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
-      );
-    // Recreating a deleted entry follows its tombstone.
-    const tombstone = deleted?.find((entry) => entry.slug === key);
-    await tools.client.remember(
-      key,
-      body,
-      current?.createdAt ?? tombstone?.createdAt ?? 0,
-    );
-    // The relay keeps the newest write without checking the version, so only
-    // a read shows whether another session's write replaced this one. The
-    // read is from the writer, so any head other than this text, even one
-    // that restores the text this write replaced, is newer. A read that fails
-    // cannot tell.
-    const readBack = await tools.client
-      .memories(key, true)
-      .catch(() => undefined);
-    const now = readBack?.entries.find((entry) => entry.slug === key);
-    if (now && now.body !== body)
+    if (result.conflict === "replaced")
       throw new Error(
         `conflict: ${key} was saved, but another session's write replaced it. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
       );
-    const removed = readBack?.deleted?.find((entry) => entry.slug === key);
-    if (removed && removed.createdAt !== tombstone?.createdAt)
+    if (result.conflict === "deleted")
       throw new Error(
         `conflict: ${key} was saved, but another session deleted it. Check with mem_get whether it should exist before you write it again.`,
       );
-    const saved = `saved; version ${await memoryVersion(body)}`;
+    const saved = `saved; version ${result.version}`;
     if (key !== "core") return saved;
     const size = new TextEncoder().encode(body).length;
     const amount =
@@ -1759,21 +1729,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   async mem_rm(tools, args) {
     const key = memorySlug(required(args, "slug"));
     const expected = required(args, "expected");
-    // NIP-AE has no tombstone for core; only a write replaces it.
-    if (key === "core")
-      throw new Error("core cannot be deleted; replace it with mem_set.");
-    const { entries, partial } = await tools.client.memories(key, true);
-    const current = entries.find((entry) => entry.slug === key);
-    if (!current && partial)
-      throw new Error(`Memory ${key} could not be read; try again.`);
-    if (!current) throw new Error(`No memory ${key}.`);
-    // As with mem_set, nothing another session wrote since this one read it
-    // is lost.
-    if (expected !== (await memoryVersion(current.body)))
+    const result = await deleteMemory(tools.client, key, expected);
+    if (!result.deleted)
       throw new Error(
-        `${key} changed since version ${expected}. Read it again with mem_get before you delete it.`,
+        {
+          core: "core cannot be deleted; replace it with mem_set.",
+          unreadable: `Memory ${key} could not be read; try again.`,
+          missing: `No memory ${key}.`,
+          changed: `${key} changed since version ${expected}. Read it again with mem_get before you delete it.`,
+        }[result.problem],
       );
-    await tools.client.remember(key, null, current.createdAt);
     return `deleted ${key}`;
   },
 
@@ -3822,23 +3787,14 @@ function memorySlug(slug: string) {
   return key;
 }
 
+export { memoryVersion };
+
 /** The size the base prompt asks agents to keep `core` under. */
 const CORE_TARGET_BYTES = 10_000;
 /** What a memory search shows: entries, lines of each, and characters of a line. */
 const SEARCH_ENTRIES = 20;
 const SEARCH_LINES = 3;
 const SEARCH_LINE_CHARS = 160;
-
-/** A memory's version: the start of the SHA-256 of its text. */
-export async function memoryVersion(body: string) {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(body),
-  );
-  return [...new Uint8Array(digest).slice(0, 8)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 /** The entries whose slug or text has every word of `q`, newest first, each
  * with a few of its matching lines cut around the first match. Empty when
