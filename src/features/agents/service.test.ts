@@ -122,6 +122,7 @@ import {
   readInterrupted,
   writeInterrupted,
 } from "./interrupted";
+import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { saveOwnerSections } from "./prompt-sections";
 import { startingFolder } from "./conversation-folders";
 import { memoryStorage } from "./test-fakes";
@@ -12014,6 +12015,710 @@ describe("a turn closing or reloading the app stopped", () => {
     third.service.resumeInterrupted();
     await settle();
     expect(third.run).not.toHaveBeenCalled();
+  });
+
+  describe("when the owner chose to resume without asking", () => {
+    const auto = (storage: ReturnType<typeof memoryStorage>) => {
+      storage.setItem(AUTO_RESUME_KEY, "on");
+      return storage;
+    };
+
+    it("resumes at start, says so, and asks once a turn it resumed is stopped again", async () => {
+      const asked = mention();
+      const second = await setup({
+        storage: auto(await stopped(asked)),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+        answer: ({ workingUntil }) => workingUntil(working()),
+      });
+      await vi.waitFor(() => expect(second.run).toHaveBeenCalledOnce());
+      expect(resumedOf(second.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(second.service.snapshot().interrupted).toEqual([]);
+      expect(
+        names(second.service.snapshot().resumedAutomatically ?? []),
+      ).toEqual(["Echo"]);
+      second.service.dismissResumedAutomatically();
+      expect(second.service.snapshot().resumedAutomatically).toEqual([]);
+      second.connect(false);
+      // It stopped the app again, as a turn that crashes it would.
+      const third = await setup({
+        storage: reopen(second.storage),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await settle();
+      expect(names(third.service.snapshot().interrupted)).toEqual(["Echo"]);
+      expect(third.run).not.toHaveBeenCalled();
+    });
+
+    it("asks about a mention from someone who can no longer direct the agent", async () => {
+      const asked = eventDto(
+        message(author, channel, "Echo, go on", nowSeconds(), [["p", bot]]),
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+      expect(readInterrupted(app.storage)).toEqual({
+        [bot]: { [asked.id]: channel },
+      });
+    });
+
+    it("asks about a mention older than a day", async () => {
+      const asked = ownerMessage(
+        channel,
+        "Echo, go on",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+      expect(app.service.snapshot().resumedAutomatically ?? []).toEqual([]);
+      // The owner can still resume it.
+      app.service.resumeInterrupted();
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+    });
+
+    it("keeps asking about agents it already asked about when the owner turns it on", async () => {
+      const asked = mention();
+      const app = await setup({
+        storage: await stopped(asked),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await settle();
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      await app.storage.set(AUTO_RESUME_KEY, "on");
+      // Any later update, such as the community reconnecting.
+      app.connect(false);
+      app.connect(true);
+      await settle();
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("asks only, when an agent resumes one turn and asks about another", async () => {
+      const fresh = mention();
+      const old = ownerMessage(
+        channel,
+        "Echo, and this",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, {
+        [fresh.id]: channel,
+        [old.id]: channel,
+      });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [fresh, old],
+        answer: ({ workingUntil }) => workingUntil(working()),
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(app.service.snapshot().resumedAutomatically ?? []).toEqual([]);
+    });
+
+    it("asks when another copy finished the turn after this one started", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      // What another program saved since: it resumed the turn and finished.
+      const saved = reopen(local);
+      saved.removeItem(`${INTERRUPTED_PREFIX}${bot}`);
+      const storage: AgentStore = {
+        keys: local.keys,
+        get: local.get,
+        set: local.set,
+        add: local.add,
+        read: saved.read,
+        scan: saved.scan,
+      };
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("keeps a turn whose channel it could not confirm yet, rather than forget it", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          // Not found, as when the session drops a channel it does not know.
+          history: [],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValueOnce(
+              new Error("Relay unavailable"),
+            );
+          },
+        });
+        await vi.waitFor(() =>
+          expect(app.session.channels.resolve).toHaveBeenCalledWith(
+            ["saved"],
+            expect.objectContaining({ viewerLookup: false }),
+          ),
+        );
+        await settle();
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("asks once a few tries could not confirm a turn's channel", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            // As for a channel the owner was removed from.
+            vi.mocked(resolve).mockRejectedValue(new Error("Denied"));
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("asks when the owner turned it off in another copy since this one started", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      const saved = reopen(local);
+      saved.removeItem(AUTO_RESUME_KEY);
+      const storage: AgentStore = {
+        keys: local.keys,
+        get: local.get,
+        set: local.set,
+        add: local.add,
+        read: saved.read,
+        scan: saved.scan,
+      };
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("holds no follow-ups for an agent that asks, in a chat nothing resumed in", async () => {
+      const asked = mention();
+      const other = ownerMessage("elsewhere", "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: "elsewhere" });
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let resume!: MockInstance<
+        ReturnType<typeof followUpQueue>["resumeAfter"]
+      >;
+      const app = await setup({
+        storage,
+        identities: [echo, birch],
+        resumes: true,
+        history: [asked, other],
+        answer: ({ workingUntil }) => workingUntil(working()),
+        extend: ({ session }) => {
+          resume = vi.spyOn(followUpQueue(session), "resumeAfter");
+        },
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]),
+      );
+      expect(resume.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+      resume.mockRestore();
+    });
+
+    it("pauses follow-ups for an agent that asks, in a chat another resumes in", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: channel });
+      // Birch's turn was resumed this way before, and the app stopped again.
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let resume!: MockInstance<
+        ReturnType<typeof followUpQueue>["resumeAfter"]
+      >;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const app = await setup({
+        storage,
+        identities: [echo, birch],
+        resumes: true,
+        history: [asked, other],
+        answer: ({ workingUntil }) => workingUntil(working()),
+        extend: ({ session }) => {
+          resume = vi.spyOn(followUpQueue(session), "resumeAfter");
+          pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+        },
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+      // Saved follow-ups there wait for the owner's Send, not for Birch.
+      expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+      expect(resume.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+      resume.mockRestore();
+      pause.mockRestore();
+    });
+
+    it("lets follow-ups wait for the owner's Send when a turn it held asks", async () => {
+      const asked = ownerMessage(
+        channel,
+        "Echo, go on",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+        extend: ({ session }) => {
+          pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+        },
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      expect(pause).toHaveBeenCalledWith(bot, { [asked.id]: channel });
+      pause.mockRestore();
+    });
+
+    it("asks when it could not read which turns it resumed this way", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      const storage: AgentStore = {
+        ...local,
+        read: async (key) => {
+          if (key.startsWith(AUTO_RESUMED_PREFIX))
+            throw new Error("Unreadable");
+          return local.read(key);
+        },
+      };
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+        });
+        await vi.waitFor(() =>
+          expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+        );
+        await settle();
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("asks when the owner turns it off while it still tries", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValueOnce(
+              new Error("Relay unavailable"),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        // Turned off in another copy before the next try.
+        storage.removeItem(AUTO_RESUME_KEY);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("keeps held follow-ups while custody is only uncertain", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValue(new Error("Unavailable"));
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        // Nothing it held lets go: the turn is still saved for this copy.
+        expect(
+          pause.mock.calls.filter(([, turns]) => Object.keys(turns).length),
+        ).toEqual([]);
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("neither starts nor forgets a turn once another copy holds the agent", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // Another copy holds Echo from the next claim on, mid-read.
+        app.native.claim.mockImplementation(async () => false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+        expect(pause).toHaveBeenCalledWith(bot, { [asked.id]: "saved" });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("tries again once custody that was unknown mid-read is held", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // A claim fails mid-read: no copy is known to hold Echo.
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        expect(
+          pause.mock.calls.filter(([, turns]) => Object.keys(turns).length),
+        ).toEqual([]);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("pauses follow-ups for an agent first held later that asks, in a chat resumed earlier", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: channel });
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo, birch],
+          resumes: true,
+          history: [asked, other],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ native, session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            // Another copy holds Birch at first.
+            native.claim.mockImplementation(
+              async (pubkey: string) => pubkey !== sibling,
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        expect(pause.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+        expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("asks once custody unknown mid-read turns out lost and comes back", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        // Another copy holds Echo, and may run the turn; then hands it back.
+        app.native.claim.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("pauses follow-ups for an agent another copy took during its check, once held again", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const local = auto(memoryStorage());
+      await writeInterrupted(local, bot, { [asked.id]: channel });
+      await writeInterrupted(local, sibling, { [other.id]: channel });
+      local.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      let open!: () => void;
+      const gate = new Promise<void>((done) => {
+        open = done;
+      });
+      let gated = true;
+      const storage: AgentStore = {
+        ...local,
+        read: async (key) => {
+          if (gated && key === `${AUTO_RESUMED_PREFIX}${sibling}`) await gate;
+          return local.read(key);
+        },
+      };
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      const notBirch = async (pubkey: string) => pubkey !== sibling;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo, birch],
+          resumes: true,
+          history: [asked, other],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ native, session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            native.claim.mockImplementation(notBirch);
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        // Birch is held, and taken again while the check reads its record.
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockImplementation(notBirch);
+        await vi.advanceTimersByTimeAsync(60_000);
+        gated = false;
+        open();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pause.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+        expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("resumes a placed mention in the place, and with the notes, its first turn was given", async () => {
