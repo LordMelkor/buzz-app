@@ -14,7 +14,7 @@ import {
   nowSeconds,
   pendingMessageIds,
 } from "./model";
-import { RemindDialog } from "./RemindDialog";
+import { RemindMenu } from "./RemindMenu";
 import { RemindersPage } from "./RemindersPage";
 import styles from "./Reminders.module.css";
 import { noState, noSubscribe, scopeOf, useReminders } from "./react";
@@ -281,9 +281,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     id: "remind-me",
     title: "Remind me",
     group: "primary",
-    icon: () => <AlarmIcon size={16} aria-hidden="true" />,
+    placement: "menu",
     matches: (_message, session) => !!session.reminders,
-    component: RemindDialog,
+    component: RemindMenu,
     marker: Marker,
   });
 };

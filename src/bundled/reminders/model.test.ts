@@ -4,7 +4,6 @@ import {
   MAX_DELAY_MS,
   TIME_PRESETS,
   countDue,
-  customDefaultDate,
   dueDateLabel,
   dueLabel,
   dueSince,
@@ -13,7 +12,6 @@ import {
   navigableTarget,
   nextDelay,
   nowSeconds,
-  parseCustomDateTime,
   pendingMessageIds,
   presetHint,
   shiftedFrom,
@@ -182,28 +180,10 @@ describe("time presets", () => {
     expect(new Date((at["Next Monday at 9am"] ?? 0) * 1000).getDay()).toBe(1);
   });
 
-  it("accepts only well-formed future custom times", () => {
-    const day = (offset: number) => {
-      const d = new Date(Date.now() + offset);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    };
-    expect(parseCustomDateTime(day(86_400_000), "14:30")).toBeGreaterThan(
-      nowSeconds(),
-    );
-    expect(parseCustomDateTime(day(-365 * 86_400_000), "09:00")).toBeNull();
-    expect(parseCustomDateTime("", "09:00")).toBeNull();
-    expect(parseCustomDateTime("2099-01-01", "")).toBeNull();
-    expect(parseCustomDateTime("not-a-date", "09:00")).toBeNull();
-    expect(parseCustomDateTime("2099-01-01", "99:99")).toBeNull();
-    expect(todayDateString()).toBe(day(0));
-  });
-
-  it("starts custom times at the next 9am", () => {
+  it("names today as a zero-padded local date", () => {
     try {
-      vi.useFakeTimers({ toFake: ["Date"], now: new Date("2030-06-20T08:59") });
-      expect(customDefaultDate()).toBe("2030-06-20");
-      vi.setSystemTime(new Date("2030-06-20T09:00"));
-      expect(customDefaultDate()).toBe("2030-06-21");
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(2030, 0, 5, 23, 30) });
+      expect(todayDateString()).toBe("2030-01-05");
     } finally {
       vi.useRealTimers();
     }
@@ -213,11 +193,10 @@ describe("time presets", () => {
     const zone = process.env.TZ;
     process.env.TZ = "America/Los_Angeles";
     try {
-      const skipped = parseCustomDateTime("2099-03-08", "02:30");
-      expect(skipped).not.toBeNull();
-      expect(shiftedFrom("02:30", skipped ?? 0)).toBe(true);
-      const ordinary = parseCustomDateTime("2099-03-08", "04:30");
-      expect(shiftedFrom("04:30", ordinary ?? 0)).toBe(false);
+      const local = (time: string) =>
+        Math.floor(new Date(`2099-03-08T${time}`).getTime() / 1000);
+      expect(shiftedFrom("02:30", local("02:30"))).toBe(true);
+      expect(shiftedFrom("04:30", local("04:30"))).toBe(false);
     } finally {
       if (zone === undefined) delete process.env.TZ;
       else process.env.TZ = zone;

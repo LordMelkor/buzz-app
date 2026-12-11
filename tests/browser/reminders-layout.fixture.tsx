@@ -2,11 +2,17 @@ import { apply as applyReminders } from "../../src/bundled/reminders";
 import { PageNavigation } from "../../src/app/shell/PageNavigation";
 import type { Page, RegisteredPage } from "../../src/features/pages/service";
 import { useState } from "react";
-import { RemindDialog } from "../../src/bundled/reminders/RemindDialog";
+import { RemindMenu } from "../../src/bundled/reminders/RemindMenu";
 import type { ChannelMessage } from "../../src/features/relay/contracts";
 import type { RelaySession } from "../../src/features/relay/session";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import { Dialog } from "../../src/shared/design-system/ui/Dialog";
+import {
+  MenuPopup,
+  MenuRoot,
+  MenuTrigger,
+} from "../../src/shared/design-system/ui/Menu";
+import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { createRoot } from "react-dom/client";
 import { RemindersPage } from "../../src/bundled/reminders/RemindersPage";
 import type {
@@ -228,17 +234,42 @@ function DockPreview() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
+/** The message menu's Remind me submenu, on a demo button. */
+function RemindButton({
+  message,
+  children,
+}: {
+  message: ReminderTarget;
+  children: string;
+}) {
+  return (
+    <MenuRoot>
+      <MenuTrigger render={<Button size="sm">{children}</Button>} />
+      <MenuPopup>
+        <RemindMenu
+          message={
+            {
+              id: message.eventId,
+              channelId: message.channelId,
+              authorId: message.authorPubkey,
+              content: message.preview,
+            } as ChannelMessage
+          }
+          session={connection.session as unknown as RelaySession}
+        />
+      </MenuPopup>
+    </MenuRoot>
+  );
+}
+
 function Preview() {
-  const [dialog, setDialog] = useState<ReminderTarget>();
   const [source, setSource] = useState<ReminderTarget>();
   const [conversation, setConversation] = useState(false);
   return (
     <div className="flex flex-col" style={{ width, height: "100vh" }}>
       {demo && (
         <div className="flex flex-wrap items-center gap-2 p-4">
-          <Button size="sm" onClick={() => setDialog(target("b"))}>
-            Set a reminder
-          </Button>
+          <RemindButton message={target("b")}>Set a reminder</RemindButton>
           <Button
             size="sm"
             variant="ghost"
@@ -251,20 +282,6 @@ function Preview() {
           </span>
         </div>
       )}
-      {dialog && (
-        <RemindDialog
-          message={
-            {
-              id: dialog.eventId,
-              channelId: dialog.channelId,
-              authorId: dialog.authorPubkey,
-              content: dialog.preview,
-            } as ChannelMessage
-          }
-          session={connection.session as unknown as RelaySession}
-          close={() => setDialog(undefined)}
-        />
-      )}
       {source && (
         <Dialog
           open
@@ -273,16 +290,7 @@ function Preview() {
           description={
             conversation ? "Demo conversation" : "Demo source message"
           }
-          actions={
-            <Button
-              onClick={() => {
-                setDialog(source);
-                setSource(undefined);
-              }}
-            >
-              Remind me
-            </Button>
-          }
+          actions={<RemindButton message={source}>Remind me</RemindButton>}
         >
           <div className="flex flex-col gap-4">
             {(conversation
@@ -328,4 +336,6 @@ function Preview() {
     </div>
   );
 }
-createRoot(root).render(dock ? <DockPreview /> : <Preview />);
+createRoot(root).render(
+  <ToastProvider>{dock ? <DockPreview /> : <Preview />}</ToastProvider>,
+);
