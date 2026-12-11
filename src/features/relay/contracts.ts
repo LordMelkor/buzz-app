@@ -164,6 +164,10 @@ export type ChannelMessage = Readonly<{
   /** Signed `thread-title` tag on a top-level message: the signer's claim
    * that it is only its thread's title. Display metadata, not authority. */
   threadTitle?: true;
+  /** The claim comes from a later edit signed by the original's key, so it
+   * covers whatever content the author keeps: a body of several lines still
+   * shows as one flattened title line. See NIP-TT "Claims in edits". */
+  threadTitleFromEdit?: true;
   /** Signed `buzz:request` tag: the agent's claim of the triggering message
    * this update belongs to, separate from its flattened reply link. */
   request?: string;

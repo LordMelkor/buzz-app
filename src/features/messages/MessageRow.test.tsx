@@ -733,6 +733,14 @@ it("draws a thread-title root as one line that opens its thread, and in full in 
     // A failed send keeps its full row, so its Retry stays in the timeline.
     rerender(<MessageRow row={{ ...title, delivery: "failed" }} {...props} />);
     expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
+    // A Send to channel copy keeps its full row, which opens its source thread.
+    rerender(
+      <MessageRow
+        row={{ ...title, sentFromThread: { rootId: "source" } }}
+        {...props}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
   } finally {
     cleanup();
   }
@@ -973,6 +981,22 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
     );
     expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
     expect(screen.getByText("The details")).toBeInTheDocument();
+    // A claim made in an edit covers the whole body, flattened onto the line.
+    rerender(
+      <MessageRow
+        row={{
+          ...title,
+          threadTitleFromEdit: true,
+          content: "Release\n\nThe details",
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: Release The details, /,
+      }),
+    ).toBeInTheDocument();
     // A message renderer that claims the root keeps its card.
     const cards = [
       {

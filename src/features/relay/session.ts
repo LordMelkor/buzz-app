@@ -97,6 +97,7 @@ import { objectBody } from "./body";
 import { agentAudience, detailsBrief, messageAudience } from "./audience";
 import type {
   ChannelList,
+  ChannelMessage,
   ChannelReadOptions,
   ChannelSummary,
 } from "./contracts";
@@ -163,7 +164,7 @@ import {
 import { createMessages, replyInvocationIntents } from "./messages";
 import { createOwnerMentionStore } from "./owner-mentions";
 import { retryRead } from "./read-retry";
-import { messageAuthor } from "./fold";
+import { foldMessages, messageAuthor } from "./fold";
 import { createThreadView, resumeAfter, type ThreadResume } from "./threads";
 import { ByteLru } from "./budget";
 import { createRelayProfiler } from "./profiling";
@@ -3589,6 +3590,102 @@ export function createRelaySession(
         // find() also reads the local writes, which can change apart from the
         // outbox snapshot a caller holds.
         () => `${evidenceRevision()}:${localWritesRevision()}`,
+        transport
+          ? async (
+              original: EventData,
+              owner: string | undefined,
+            ): Promise<
+              { row: ChannelMessage; events: readonly EventData[] } | undefined
+            > => {
+              const channelId = original.tags.find(
+                ([name]) => name === "h",
+              )?.[1];
+              if (!channelId) return undefined;
+              const settings = {
+                signal: AbortSignal.any([
+                  lifetime.signal,
+                  AbortSignal.timeout(15_000),
+                ]),
+                priority: "foreground",
+              } as const;
+              // Strong reads: an edit made on another device a moment ago
+              // must be in the body a title decision republishes. Overlays
+              // are read by `#e` alone, as a thread does: a deletion need not
+              // carry the channel's `h` tag.
+              const scope = { limit: 500, consistency: "strong" } as const;
+              // Relay history only: a projected local write could be one the
+              // relay refused, or one discarded before the next read.
+              const relayHeld = (filters: readonly ReadFilter[]) =>
+                finiteRead(filters, settings, (signal) =>
+                  readVerified(filters, { ...settings, signal }),
+                );
+              const overlays: readonly EventData[] = await relayHeld([
+                { kinds: [5, 9005, 40003], "#e": [original.id], ...scope },
+              ]);
+              const edits = overlays.filter((event) => event.kind === 40003);
+              const removals: readonly EventData[] = edits.length
+                ? await relayHeld([
+                    {
+                      kinds: [5, 9005],
+                      "#e": edits.map((event) => event.id),
+                      ...scope,
+                    },
+                  ])
+                : [];
+              // The only local input: this device's edits of the message, and
+              // its deletions of those edits, still pending now. One the relay
+              // refused is shown by no other client.
+              const targets = new Set([
+                original.id,
+                ...edits.map((event) => event.id),
+              ]);
+              const pending = local().flatMap(({ event, signed, refused }) =>
+                !refused && (event.kind === 40003 || event.kind === 5)
+                  ? [signed ?? event]
+                  : [],
+              );
+              for (const event of pending)
+                if (
+                  event.kind === 40003 &&
+                  event.tags.some(
+                    ([name, value]) => name === "e" && value === original.id,
+                  )
+                )
+                  targets.add(event.id);
+              const unsent = pending.filter((event) =>
+                event.tags.some(
+                  ([name, value]) =>
+                    name === "e" &&
+                    !!value &&
+                    targets.has(value) &&
+                    (event.kind === 5 || value === original.id),
+                ),
+              );
+              const events = [
+                ...new Map(
+                  [original, ...overlays, ...removals, ...unsent].map(
+                    (event) => [event.id, event],
+                  ),
+                ).values(),
+              ];
+              const row = foldMessages(
+                channelId,
+                transport.relayAuthor,
+                events,
+                {
+                  signingAuthority: transport.archiveAuthority,
+                  // Only this message's author matters, and its owner was
+                  // verified for this read rather than peeked from a cache.
+                  agentOwner: (pubkey) =>
+                    pubkey ===
+                    messageAuthor(original, transport.archiveAuthority)
+                      ? owner
+                      : undefined,
+                },
+              ).find((item) => item.id === original.id);
+              return row && { row, events };
+            }
+          : undefined,
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {
