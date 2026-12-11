@@ -33,6 +33,15 @@ Never use `git stash`; worktrees share one stash list.
   plugin in [buzz-plugins](https://github.com/block/buzz-plugins). Bundling a
   plugin here needs a core maintainer's agreement each time. When changing a
   shipped plugin's default, follow [plugin defaults](docs/plugin-defaults.md).
+  [Plugin API design](docs/plugin-api-design.md) says what belongs in core.
+- **Plugin API.** When a plugin needs something the API can't do, add the
+  smallest generic host capability in its own PR, and keep the feature in the
+  plugin. Name and document it by what the host does (a row control, a message
+  action, a slot), never by one plugin's concept, unless the host already has
+  it. The plugin owns wording, policy and when things show. Make a slot that
+  several plugins could want a keyed list, ship a capability marker and a guide
+  entry, and name a second plausible consumer in the PR. Reviewers treat a
+  plugin-specific host API as a blocking finding.
 - **Help guide.** When a change makes a significant product change, update
   [the help guide](docs/buzz-help.md). Agents answer product questions from it,
   so keep it short.

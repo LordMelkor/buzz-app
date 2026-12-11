@@ -6,6 +6,8 @@ API v1 loads one file from a blob URL: no CSS, no assets and no runtime imports.
 
 **Every specific here is a preview and can change between versions.** The reference is the code: the author types in [`src/plugins/author.ts`](https://github.com/block/buzz-app/blob/main/src/plugins/author.ts) and the bundled plugins in [`src/bundled/`](https://github.com/block/buzz-app/tree/main/src/bundled). [Plugins](https://github.com/block/buzz-app/blob/main/docs/plugins.md) says which parts change least. It describes the latest Buzz, which can have services this app doesn't.
 
+If your plugin needs something the API can't do, propose a generic host capability as [designing plugin APIs](https://github.com/block/buzz-app/blob/main/docs/plugin-api-design.md) describes, rather than one named for your plugin.
+
 ## Workflow
 
 1. Write a small first version as plain JS in a folder in your workspace, with no build step. A bundler is worth it only if it emits a single `plugin.js` with classic JSX and no runtime imports.
