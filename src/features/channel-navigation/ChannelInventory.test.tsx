@@ -5147,7 +5147,7 @@ it("adds a plugin's row menu items after Mute, with their icons, waiting while t
 });
 
 it.each(["row", "header"] as const)(
-  "groups Mute and two plugins' notification items under Notifications in the %s menu, omitting an item whose icon throws and keeping the sidebar and the other items",
+  "keeps Mute usable and restores focus in the %s menu when a grouped plugin icon throws",
   async (menu) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const preferences = createSidebarPreferencesStore({
@@ -5167,47 +5167,33 @@ it.each(["row", "header"] as const)(
         "ready",
         undefined,
         undefined,
-        rowRegistry(
-          {
-            version: 1,
-            id: "snooze",
-            menuItems: () => [
-              {
-                id: "broken",
-                label: "Broken icon",
-                icon: <BrokenRow />,
-                group: "notifications",
-                onSelect: () => {},
-              },
-              {
-                id: "healthy",
-                label: "Healthy item",
-                icon: <svg />,
-                onSelect: () => {},
-              },
-              {
-                id: "hour",
-                label: "Snooze for an hour",
-                icon: <svg />,
-                group: "notifications",
-                onSelect: () => {},
-              },
-            ],
-          },
-          {
-            version: 1,
-            id: "digest",
-            menuItems: () => [
-              {
-                id: "daily",
-                label: "Daily digest",
-                icon: <svg />,
-                group: "notifications",
-                onSelect: () => {},
-              },
-            ],
-          },
-        ),
+        rowRegistry({
+          version: 1,
+          id: "snooze",
+          menuItems: () => [
+            {
+              id: "broken",
+              label: "Broken icon",
+              icon: <BrokenRow />,
+              group: { id: "notifications", label: "Other title" },
+              onSelect: () => {},
+            },
+            {
+              id: "hour",
+              label: "Snooze for an hour",
+              icon: <svg />,
+              group: { id: "notifications", label: "Snooze" },
+              onSelect: () => {},
+            },
+            {
+              id: "healthy",
+              label: "Healthy item",
+              icon: <svg />,
+              group: { id: "notifications", label: " " },
+              onSelect: () => {},
+            },
+          ],
+        }),
       );
       render(
         h.view(
@@ -5222,11 +5208,10 @@ it.each(["row", "header"] as const)(
       );
       const user = userEvent.setup();
       const row = await screen.findByRole("button", { name: "alpha" });
-      if (menu === "row") fireEvent.keyDown(row, { key: "ContextMenu" });
-      else
-        await user.click(
-          screen.getByRole("button", { name: "Channel actions" }),
-        );
+      const header = screen.getByRole("button", { name: "Channel actions" });
+      const opener = { row, header }[menu];
+      if (menu === "row") fireEvent.keyDown(opener, { key: "ContextMenu" });
+      else await user.click(opener);
       expect(
         await screen.findByRole("menuitem", { name: "Healthy item" }),
       ).toBeVisible();
@@ -5239,10 +5224,7 @@ it.each(["row", "header"] as const)(
         within(notifications)
           .getAllByRole("menuitem")
           .map((item) => item.textContent),
-      ).toEqual(["Mute", "Snooze for an hour", "Daily digest"]);
-      expect(
-        screen.queryByRole("menuitem", { name: "Broken icon" }),
-      ).toBeNull();
+      ).toEqual(["Mute", "Snooze for an hour"]);
       fireEvent.click(
         within(notifications).getByRole("menuitem", { name: "Mute" }),
       );
@@ -5250,7 +5232,7 @@ it.each(["row", "header"] as const)(
         expect(preferences.queries.snapshot().data?.muted).toEqual(["alpha"]),
       );
       await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-      expect(document.activeElement === row).toBe(menu === "row");
+      await waitFor(() => expect(opener).toHaveFocus());
       for (const name of [/^alpha/, "beta", "gamma"])
         expect(screen.getByRole("button", { name })).toBeInTheDocument();
       expect(screen.queryByRole("alert")).toBeNull();
@@ -5260,6 +5242,79 @@ it.each(["row", "header"] as const)(
     }
   },
 );
+
+it("combines actions across plugins at the first group's position and keeps a lone action flat", async () => {
+  const user = userEvent.setup();
+  const downloaded: string[] = [];
+  const registry = rowRegistry(
+    {
+      version: 1,
+      id: "files",
+      menuItems: () => [
+        {
+          id: "broken",
+          label: "Broken icon",
+          icon: <BrokenRow />,
+          group: { id: "export", label: "Export" },
+          onSelect: () => {},
+        },
+        {
+          id: "text",
+          label: "Text file",
+          icon: <svg />,
+          group: { id: "export", label: "Export" },
+          onSelect: () => {},
+        },
+        {
+          id: "pin",
+          label: "Pin channel",
+          icon: <svg />,
+          group: { id: "files.pin", label: "Pin" },
+          onSelect: () => {},
+        },
+      ],
+    },
+    {
+      version: 1,
+      id: "calendar",
+      menuItems: (row) => [
+        {
+          id: "events",
+          label: "Calendar events",
+          icon: <svg />,
+          group: { id: "export", label: "Download" },
+          onSelect: () => {
+            downloaded.push(row.id);
+          },
+        },
+      ],
+    },
+  );
+  const h = fixture(undefined, "ready", undefined, undefined, registry);
+  render(h.view("alpha"), {
+    onCaughtError(error) {
+      if (!(error instanceof Error && error.message === "broken child"))
+        throw error;
+    },
+  });
+  const row = await screen.findByRole("button", { name: "alpha" });
+  fireEvent.keyDown(row, { key: "ContextMenu" });
+  const trigger = await screen.findByRole("menuitem", { name: "Export" });
+  const items = screen.getAllByRole("menuitem");
+  expect(items[items.indexOf(trigger) + 1]).toHaveAccessibleName("Pin channel");
+  await user.hover(trigger);
+  const popup = await screen.findByRole("menu", { name: "Export for alpha" });
+  expect(
+    within(popup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Text file", "Calendar events"]);
+  await user.click(
+    within(popup).getByRole("menuitem", { name: "Calendar events" }),
+  );
+  expect(downloaded).toEqual(["alpha"]);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+});
 
 it("gives a Solo row's plugin menu items the same section key as its render", async () => {
   const keys = vi.fn();

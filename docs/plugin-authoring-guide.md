@@ -784,16 +784,22 @@ name the same section, and `component`, `actions`, and `header` are omitted.
 
 ## Sidebar row menu items
 
-`sidebarRows.register({ version: 1, id, menuItems })` adds items to a
-conversation's menu, in the sidebar row menu and the channel header `⋯` menu.
-Buzz asks `menuItems(row)` each time the menu renders and lists the items
-after Mute. Each item has `id`, `label`, `icon` and `onSelect`.
+Use `sidebarRows.register({ version: 1, id, menuItems })` to add actions to
+the sidebar row and channel header `⋯` menus. Buzz calls `menuItems(row)` on
+each render. Return actions with `id`, `label`, `icon` and `onSelect`.
 
-An item may set `group: "notifications"`. When Mute and the grouped items
-total two or more, Buzz draws one Notifications submenu: Mute first, then the
-grouped items by contribution key. With fewer, every item stays flat. Hosts
-that do this set `sidebarRows.menuGroups === true`; older hosts ignore `group`
-and show the items flat, so you don't need to check it.
+Give related actions the same `group`, such as
+`{ id: "example.export", label: "Export" }` for CSV and JSON downloads.
+Two or more actions with the same group ID share a submenu. The first
+action sets its position, title and icon. Buzz lists Mute first when
+available, then contributions by key, preserving each array's order.
+Mute uses `{ id: "notifications", label: "Notifications" }`.
+
+Group IDs are shared across plugins. Prefix one with your plugin ID unless
+you want to join another group. Use the same ID format as actions and a
+nonblank label. Single actions and items with invalid groups stay flat.
+Hosts with this feature set `sidebarRows.menuGroups === true`. Older hosts
+ignore `group` and show the actions flat.
 
 ## Solo draft titles
 

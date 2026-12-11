@@ -37,16 +37,14 @@ export type SidebarRowSortModifier = Readonly<{
   compare: (a: SidebarRow, b: SidebarRow) => number;
 }>;
 /**
- * A row menu item. `group: "notifications"` asks to join Buzz's Mute:
- * - the host picks the layout from a count only: Mute plus grouped items
- *   totalling two or more share one Notifications submenu, fewer stay flat;
- * - the submenu lists Mute, then grouped items by contribution key;
- * - a contribution that throws adds no items, and an item that fails to draw
- *   hides only itself, never Mute;
- * - the field cannot move, hide or rename a host item.
+ * Items sharing a group id form a submenu at the first item's position.
+ * Host items come first, then contributions by key, each in returned order.
+ * The first item supplies the label and icon. A lone or invalid group stays
+ * flat. A throwing contribution adds nothing and a failed item hides only
+ * itself. Grouping grants no control over another item's action or label.
  */
 export type SidebarRowMenuItem = SidebarSectionAction &
-  Readonly<{ group?: "notifications" }>;
+  Readonly<{ group?: Readonly<{ id: string; label: string }> }>;
 export type SidebarRowContribution = Readonly<{
   version: 1;
   id: string;
@@ -235,7 +233,20 @@ export function sidebarRowMenuItems(
               (item, index, valid) =>
                 valid.findIndex((other) => other.id === item.id) === index,
             )
-            .map((item) => ({ ...item, key: `${entry.key}/${item.id}` }))
+            .map(({ group, ...item }: SidebarRowMenuItem) => {
+              const { id, label } = group ?? {};
+              return {
+                ...item,
+                key: `${entry.key}/${item.id}`,
+                group:
+                  typeof id === "string" &&
+                  idPattern.test(id) &&
+                  typeof label === "string" &&
+                  label.trim()
+                    ? { id, label }
+                    : undefined,
+              };
+            })
         : [];
     } catch {
       return [];
@@ -243,20 +254,29 @@ export function sidebarRowMenuItems(
   });
 }
 
-/** Splits a row's valid menu items into a Notifications submenu, which
- * holds Mute first, and flat items; with fewer than two notification items
- * every item stays flat in contribution order. */
-export function sidebarRowMenuLayout<T extends Readonly<{ group?: unknown }>>(
-  items: readonly T[],
-  mute: boolean,
+export function sidebarRowMenuLayout(
+  entries: readonly {
+    group: SidebarRowMenuItem["group"];
+    icon: ReactElement;
+    item: ReactElement;
+  }[],
 ) {
-  const notifications = items.filter((item) => item.group === "notifications");
-  return notifications.length + (mute ? 1 : 0) < 2
-    ? { notifications: undefined, flat: items }
-    : {
-        notifications,
-        flat: items.filter((item) => item.group !== "notifications"),
-      };
+  const groups = new Map<string, ReactElement[]>();
+  const slots = [];
+  for (const { group, icon, item } of entries) {
+    const existing = group && groups.get(group.id);
+    if (existing) {
+      existing.push(item);
+      continue;
+    }
+    const items = [item];
+    if (group) groups.set(group.id, items);
+    slots.push({ group, icon, items });
+  }
+  return slots.map(({ group, icon, items }) => ({
+    submenu: group && items.length > 1 ? { ...group, icon } : undefined,
+    items,
+  }));
 }
 
 export function sidebarRowSortModes(entries: readonly RegisteredSidebarRows[]) {
