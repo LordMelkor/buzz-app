@@ -94,9 +94,8 @@ fn allows_navigation(url: &Url, development: Option<&Url>, target: NavigationTar
     }
 }
 
-/// Whether a page navigation to `url` may stay in an app webview. Websites may
-/// not; other schemes (the app's own, `about:`, `blob:`) keep the platform's
-/// handling.
+/// Whether `url` may load in an app webview. Websites may not; other schemes
+/// (the app's own, `about:`, `blob:`) keep the platform's handling.
 fn stays_in_app(url: &Url, development: Option<&Url>) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return true;
@@ -106,85 +105,19 @@ fn stays_in_app(url: &Url, development: Option<&Url>) -> bool {
         || development.is_some_and(|development| development.origin() == url.origin())
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Debug, Default)]
-enum LinuxLoadGuard {
-    #[default]
-    Idle,
-    /// `Response` cancelled a main-frame load and opened `uri` in the system
-    /// browser; the matching `load-failed` suppresses WebKit's error page
-    /// without opening the browser a second time.
-    CancelledInResponse { uri: String },
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadFailedAction {
-    SuppressErrorPageOnly,
-    OpenExternalAndSuppressErrorPage,
-    KeepDefault,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl LinuxLoadGuard {
-    fn on_response(&mut self, url: &Url, development: Option<&Url>, is_main_frame: bool) -> bool {
-        let target = if is_main_frame {
-            NavigationTarget::Page
-        } else {
-            NavigationTarget::Subframe
-        };
-        if allows_navigation(url, development, target) {
-            if is_main_frame {
-                *self = Self::Idle;
-            }
-            return true;
-        }
-        *self = Self::CancelledInResponse {
-            uri: url.as_str().to_owned(),
-        };
-        false
-    }
-
-    fn on_load_committed(&mut self) {
-        *self = Self::Idle;
-    }
-
-    fn on_load_failed(
-        &mut self,
-        failing_url: &Url,
-        development: Option<&Url>,
-        is_policy_interrupted: bool,
-    ) -> LoadFailedAction {
-        let cancelled_here = match std::mem::take(self) {
-            Self::CancelledInResponse { uri } => {
-                is_policy_interrupted || uri == failing_url.as_str()
-            }
-            Self::Idle => false,
-        };
-        if cancelled_here {
-            return LoadFailedAction::SuppressErrorPageOnly;
-        }
-        if !allows_navigation(failing_url, development, NavigationTarget::Page) {
-            return LoadFailedAction::OpenExternalAndSuppressErrorPage;
-        }
-        LoadFailedAction::KeepDefault
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::cell::RefCell;
     use std::rc::Rc;
 
     use url::Url;
     use webkit2gtk::glib::Cast;
     use webkit2gtk::{
-        LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
+        NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
         PolicyDecisionType, PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt,
         URIRequestExt, WebViewExt,
     };
 
-    use super::{allows_navigation, LinuxLoadGuard, LoadFailedAction, NavigationTarget};
+    use super::{allows_navigation, NavigationTarget};
 
     pub(super) fn install(
         platform: &tauri::webview::PlatformWebview,
@@ -192,11 +125,9 @@ mod linux {
         open_external: impl Fn(&str) + 'static,
     ) {
         let webview = platform.inner();
-        let guard = Rc::new(RefCell::new(LinuxLoadGuard::default()));
         let open_external = Rc::new(open_external);
 
         {
-            let guard = Rc::clone(&guard);
             let open_external = Rc::clone(&open_external);
             let development = development.clone();
             webview.connect_decide_policy(move |_wv, decision, policy_type| match policy_type {
@@ -230,12 +161,12 @@ mod linux {
                     else {
                         return false;
                     };
-                    let allow = guard.borrow_mut().on_response(
-                        &url,
-                        development.as_ref(),
-                        resp.is_main_frame_main_resource(),
-                    );
-                    if allow {
+                    let target = if resp.is_main_frame_main_resource() {
+                        NavigationTarget::Page
+                    } else {
+                        NavigationTarget::Subframe
+                    };
+                    if allows_navigation(&url, development.as_ref(), target) {
                         return false;
                     }
                     decision.ignore();
@@ -246,33 +177,20 @@ mod linux {
             });
         }
 
-        {
-            let guard = Rc::clone(&guard);
-            webview.connect_load_changed(move |_wv, event| {
-                if matches!(event, LoadEvent::Committed | LoadEvent::Finished) {
-                    guard.borrow_mut().on_load_committed();
-                }
-            });
-        }
-
         webview.connect_load_failed(move |_wv, _event, failing_uri, error| {
+            // `decision.ignore()` above interrupts the load with this error, and
+            // WebKitGTK's default handler shows no error page for it.
+            if error.matches(PolicyError::FrameLoadInterruptedByPolicyChange) {
+                return false;
+            }
             let Ok(failing_url) = Url::parse(failing_uri) else {
                 return false;
             };
-            let is_policy_interrupted =
-                error.matches(PolicyError::FrameLoadInterruptedByPolicyChange);
-            match guard.borrow_mut().on_load_failed(
-                &failing_url,
-                development.as_ref(),
-                is_policy_interrupted,
-            ) {
-                LoadFailedAction::SuppressErrorPageOnly => true,
-                LoadFailedAction::OpenExternalAndSuppressErrorPage => {
-                    open_external(failing_url.as_str());
-                    true
-                }
-                LoadFailedAction::KeepDefault => false,
+            if allows_navigation(&failing_url, development.as_ref(), NavigationTarget::Page) {
+                return false;
             }
+            open_external(failing_url.as_str());
+            true
         });
     }
 }
@@ -284,7 +202,7 @@ mod macos {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-    use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
     use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
     use objc2_web_kit::{
         WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKWebView,
@@ -382,13 +300,6 @@ mod macos {
         }
     );
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum InstallState {
-        Installed,
-        AlreadyInstalled,
-        Unavailable,
-    }
-
     pub(super) fn install(
         platform: &tauri::webview::PlatformWebview,
         development: Option<Url>,
@@ -396,9 +307,7 @@ mod macos {
     ) {
         // SAFETY: Wry's macOS platform webview is a `WKWebView`.
         let webview = unsafe { &*platform.inner().cast::<WKWebView>() };
-        if install_on_webview(webview, development, Box::new(open_external))
-            == InstallState::Unavailable
-        {
+        if !install_on_webview(webview, development, Box::new(open_external)) {
             eprintln!("App navigation delegate could not wrap Wry's navigation delegate");
         }
     }
@@ -407,35 +316,14 @@ mod macos {
         webview: &WKWebView,
         development: Option<Url>,
         open_external: Box<dyn Fn(&str)>,
-    ) -> InstallState {
+    ) -> bool {
         let Some(marker) = MainThreadMarker::new() else {
-            return InstallState::Unavailable;
+            return false;
         };
         let Some(current) = (unsafe { webview.navigationDelegate() }) else {
-            return InstallState::Unavailable;
+            return false;
         };
-        let current_obj: &AnyObject = current.as_ref();
-        let is_proxy: bool =
-            unsafe { msg_send![current_obj, isKindOfClass: AppNavigationDelegate::class()] };
-        if is_proxy {
-            return InstallState::AlreadyInstalled;
-        }
-        let wry_ptr = NonNull::from(current_obj);
-        // SAFETY: `wry_ptr` is a valid Objective-C object and `PROXY_KEY` is a unique address.
-        let existing = unsafe {
-            objc2::ffi::objc_getAssociatedObject(
-                wry_ptr.as_ptr(),
-                (&raw const PROXY_KEY).cast::<c_void>(),
-            )
-        };
-        if !existing.is_null() {
-            // SAFETY: `existing` was stored as an `AppNavigationDelegate` retained by `wry`.
-            let proxy = unsafe { &*(existing as *const AppNavigationDelegate) };
-            unsafe {
-                webview.setNavigationDelegate(Some(ProtocolObject::from_ref(proxy)));
-            }
-            return InstallState::AlreadyInstalled;
-        }
+        let wry_ptr = NonNull::from(current.as_ref());
         let allocated = AppNavigationDelegate::alloc(marker).set_ivars(ProxyIvars {
             wry: wry_ptr,
             development,
@@ -449,7 +337,7 @@ mod macos {
             sel!(webView:didFinishNavigation:),
         ] {
             if !proxy.respondsToSelector(selector) {
-                return InstallState::Unavailable;
+                return false;
             }
         }
         // SAFETY: attaching the proxy to `wry` (not `webview`) ties the proxy's
@@ -466,7 +354,7 @@ mod macos {
             );
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*proxy)));
         }
-        InstallState::Installed
+        true
     }
 }
 
@@ -477,143 +365,37 @@ mod tests {
     #[test]
     fn only_app_pages_load_in_app_webviews() {
         let development = Url::parse("http://localhost:1430").unwrap();
-        for (url, development, target, expected) in [
-            ("tauri://localhost/", None, NavigationTarget::Page, true),
-            (
-                "tauri://localhost/huddle.html",
-                None,
-                NavigationTarget::Page,
-                true,
-            ),
-            (
-                "http://tauri.localhost/compute-widget.html",
-                None,
-                NavigationTarget::Page,
-                true,
-            ),
-            (
-                "https://tauri.localhost/",
-                None,
-                NavigationTarget::Page,
-                true,
-            ),
-            (
-                "http://localhost:1430/channels",
-                Some(&development),
-                NavigationTarget::Page,
-                true,
-            ),
-            ("about:blank", None, NavigationTarget::Page, true),
-            (
-                "blob:tauri://localhost/0b6c8d5e",
-                None,
-                NavigationTarget::Page,
-                true,
-            ),
-            (
-                "mailto:someone@example.org",
-                None,
-                NavigationTarget::Page,
-                true,
-            ),
-            (
-                "https://github.com/example-org/example/pull/1",
-                None,
-                NavigationTarget::Page,
-                false,
-            ),
-            ("http://example.org/", None, NavigationTarget::Page, false),
-            (
-                "https://block.github.io/buzz/embed/",
-                None,
-                NavigationTarget::Page,
-                false,
-            ),
-            (
-                "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
-                None,
-                NavigationTarget::Subframe,
-                true,
-            ),
-            (
-                "http://tauri.localhost.example.org/",
-                None,
-                NavigationTarget::Page,
-                false,
-            ),
-            (
-                "http://tauri.localhost:8080/",
-                None,
-                NavigationTarget::Page,
-                false,
-            ),
-            (
-                "http://127.0.0.1:1430/",
-                Some(&development),
-                NavigationTarget::Page,
-                false,
-            ),
-            (
-                "http://localhost:1431/",
-                Some(&development),
-                NavigationTarget::Page,
-                false,
-            ),
+        for (url, development, expected) in [
+            ("tauri://localhost/", None, true),
+            ("tauri://localhost/huddle.html", None, true),
+            ("http://tauri.localhost/compute-widget.html", None, true),
+            ("https://tauri.localhost/", None, true),
+            ("http://localhost:1430/channels", Some(&development), true),
+            ("about:blank", None, true),
+            ("blob:tauri://localhost/0b6c8d5e", None, true),
+            ("mailto:someone@example.org", None, true),
+            ("https://github.com/example-org/example/pull/1", None, false),
+            ("http://example.org/", None, false),
+            ("http://tauri.localhost.example.org/", None, false),
+            ("http://tauri.localhost:8080/", None, false),
+            ("http://127.0.0.1:1430/", Some(&development), false),
+            ("http://localhost:1431/", Some(&development), false),
             // Packaged builds pass no development URL.
-            (
-                "http://localhost:1430/",
-                None,
-                NavigationTarget::Page,
-                false,
-            ),
+            ("http://localhost:1430/", None, false),
         ] {
             let parsed = Url::parse(url).unwrap();
-            assert_eq!(
-                allows_navigation(&parsed, development, target),
-                expected,
-                "{url} ({target:?})"
-            );
+            assert_eq!(stays_in_app(&parsed, development), expected, "{url}");
         }
     }
 
     #[test]
-    fn linux_load_guard_prevents_double_open_and_catches_network_failures() {
-        let mut guard = LinuxLoadGuard::default();
-        let embed = Url::parse("https://block.github.io/buzz/embed/").unwrap();
-        let website = Url::parse("https://example.org/top-nav").unwrap();
-        let app = Url::parse("tauri://localhost/").unwrap();
-
-        // Subframe responses pass without suppressing later main-frame failures.
-        assert!(guard.on_response(&embed, None, false));
-
-        // A main-frame website response cancels and suppresses the follow-up
-        // policy-interrupted load-failed without opening a second time.
-        assert!(!guard.on_response(&website, None, true));
-        assert_eq!(
-            guard.on_load_failed(&website, None, true),
-            LoadFailedAction::SuppressErrorPageOnly
-        );
-
-        // Once the cancellation has been consumed, a genuine network or TLS
-        // failure on the same URL opens it once and suppresses WebKit's error page.
-        assert_eq!(
-            guard.on_load_failed(&website, None, false),
-            LoadFailedAction::OpenExternalAndSuppressErrorPage
-        );
-
-        // A subsequent committed load clears stale cancellation state so a
-        // later failure on that URL still opens externally.
-        assert!(!guard.on_response(&website, None, true));
-        guard.on_load_committed();
-        assert_eq!(
-            guard.on_load_failed(&website, None, false),
-            LoadFailedAction::OpenExternalAndSuppressErrorPage
-        );
-
-        // App-URL failures keep WebKit's default behavior.
-        assert_eq!(
-            guard.on_load_failed(&app, None, false),
-            LoadFailedAction::KeepDefault
-        );
+    fn subframes_are_not_blocked_as_page_navigations() {
+        let website = Url::parse("https://example.org/embed/1").unwrap();
+        assert!(!allows_navigation(&website, None, NavigationTarget::Page));
+        assert!(allows_navigation(
+            &website,
+            None,
+            NavigationTarget::Subframe
+        ));
     }
 }
