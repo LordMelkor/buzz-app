@@ -1822,9 +1822,6 @@ export function ChannelInventory({
             aria-label={`${submenu.label} for ${channel.name}`}
             finalFocus={false}
           >
-            <MenuGroup>
-              <MenuGroupLabel>{submenu.label}</MenuGroupLabel>
-            </MenuGroup>
             {items}
           </MenuSubmenuPopup>
         </MenuSubmenu>,
