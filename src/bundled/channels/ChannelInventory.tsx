@@ -1774,14 +1774,8 @@ export function ChannelInventory({
     )) {
       entries.push({
         group: item.group,
-        icon: (
-          <ContributionBoundary
-            fallback={null}
-            resetIdentity={rowContributions}
-          >
-            {item.icon}
-          </ContributionBoundary>
-        ),
+        pluginKey: item.key,
+        icon: item.icon,
         item: (
           <ContributionBoundary
             key={item.key}
@@ -1807,17 +1801,33 @@ export function ChannelInventory({
         ),
       });
     }
-    for (const { submenu, items } of sidebarRowMenuLayout(entries)) {
+    for (const { submenu, items: members } of sidebarRowMenuLayout(entries)) {
+      const items = members.map((member) => member.item);
       if (!submenu) {
         actions.push(...items);
         continue;
       }
-      actions.push(
-        <MenuSubmenu key={`group:${submenu.id}`}>
+      const trigger = members.reduceRight<ReactNode>((fallback, entry) => {
+        const button = (
           <MenuSubmenuTrigger>
-            <MenuIcon>{submenu.icon}</MenuIcon>
+            <MenuIcon>{entry.icon}</MenuIcon>
             {submenu.label}
           </MenuSubmenuTrigger>
+        );
+        if (!("pluginKey" in entry)) return button;
+        return (
+          <ContributionBoundary
+            key={entry.pluginKey}
+            resetIdentity={rowContributions}
+            fallback={fallback}
+          >
+            {button}
+          </ContributionBoundary>
+        );
+      }, null);
+      actions.push(
+        <MenuSubmenu key={`group:${submenu.id}`}>
+          {trigger}
           <MenuSubmenuPopup
             aria-label={`${submenu.label} for ${channel.name}`}
             finalFocus={false}

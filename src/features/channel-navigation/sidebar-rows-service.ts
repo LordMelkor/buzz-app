@@ -39,9 +39,10 @@ export type SidebarRowSortModifier = Readonly<{
 /**
  * Items sharing a group id form a submenu at the first item's position.
  * Host items come first, then contributions by key, each in returned order.
- * The first item supplies the label and icon. A lone or invalid group stays
- * flat. A throwing contribution adds nothing and a failed item hides only
- * itself. Grouping grants no control over another item's action or label.
+ * The first item supplies the label. The trigger uses the first icon that
+ * renders and is absent if all fail. A lone or invalid group stays flat.
+ * A throwing contribution adds nothing and a failed item hides only itself.
+ * Grouping grants no control over another item's action or label.
  */
 export type SidebarRowMenuItem = SidebarSectionAction &
   Readonly<{ group?: Readonly<{ id: string; label: string }> }>;
@@ -254,16 +255,13 @@ export function sidebarRowMenuItems(
   });
 }
 
-export function sidebarRowMenuLayout(
-  entries: readonly {
-    group: SidebarRowMenuItem["group"];
-    icon: ReactElement;
-    item: ReactElement;
-  }[],
-) {
-  const groups = new Map<string, ReactElement[]>();
+export function sidebarRowMenuLayout<
+  T extends { group: SidebarRowMenuItem["group"] },
+>(entries: readonly T[]) {
+  const groups = new Map<string, T[]>();
   const slots = [];
-  for (const { group, icon, item } of entries) {
+  for (const item of entries) {
+    const { group } = item;
     const existing = group && groups.get(group.id);
     if (existing) {
       existing.push(item);
@@ -271,10 +269,10 @@ export function sidebarRowMenuLayout(
     }
     const items = [item];
     if (group) groups.set(group.id, items);
-    slots.push({ group, icon, items });
+    slots.push({ group, items });
   }
-  return slots.map(({ group, icon, items }) => ({
-    submenu: group && items.length > 1 ? { ...group, icon } : undefined,
+  return slots.map(({ group, items }) => ({
+    submenu: items.length > 1 ? group : undefined,
     items,
   }));
 }

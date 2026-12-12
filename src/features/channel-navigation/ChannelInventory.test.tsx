@@ -5275,6 +5275,13 @@ it("combines actions across plugins at the first group's position and keeps a lo
           group: { id: "files.pin", label: "Pin" },
           onSelect: () => {},
         },
+        ...["email", "link"].map((id) => ({
+          id,
+          label: id,
+          icon: <BrokenRow />,
+          group: { id: "share", label: "Share" },
+          onSelect: () => {},
+        })),
       ],
     },
     {
@@ -5303,6 +5310,7 @@ it("combines actions across plugins at the first group's position and keeps a lo
   const row = await screen.findByRole("button", { name: "alpha" });
   fireEvent.keyDown(row, { key: "ContextMenu" });
   const trigger = await screen.findByRole("menuitem", { name: "Export" });
+  expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
   const items = screen.getAllByRole("menuitem");
   expect(items[items.indexOf(trigger) + 1]).toHaveAccessibleName("Pin channel");
   trigger.focus();

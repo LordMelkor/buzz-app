@@ -968,7 +968,8 @@ each render. Return actions with `id`, `label`, `icon` and `onSelect`.
 Give related actions the same `group`, such as
 `{ id: "example.export", label: "Export" }` for CSV and JSON downloads.
 Two or more actions with the same group ID share a submenu. The first
-action sets the trigger’s position, label and icon. Buzz lists Mute first when
+action sets the trigger’s position and label. Buzz uses the first icon that
+renders and omits the trigger if all icons fail. Buzz lists Mute first when
 available, then contributions by key, preserving each array's order.
 Mute uses `{ id: "notifications", label: "Notifications" }`.
 
